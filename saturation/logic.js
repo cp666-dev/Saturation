@@ -55,6 +55,19 @@ const AddOnLogic = {
     return undefined;
   },
 
+  /**
+   * Open a package and wait for it. A session this size takes LUNA longer to load than the
+   * SDK's request timeout, so a timeout is not a failure: keep watching the current session.
+   */
+  async openAndWait(luna, uid, ms = 300000) {
+    const isOpen = async () => luna.sessions.current()?.sessionPackageUid?.value === uid;
+    try {
+      await luna.sessions.open(uid, ms);
+    } catch (e) {
+      if (!(await AddOnLogic.waitFor(isOpen, ms, 1000))) throw e;
+    }
+  },
+
   /** The user's copy, if an earlier unpack made one. */
   copyRow(luna) {
     return AddOnLogic.rowByName(luna, SESSION.copyName, SESSION.packageUid);
@@ -74,8 +87,8 @@ const AddOnLogic = {
 
     const copy = await AddOnLogic.copyRow(luna);
     if (copy) {
-      onStep('Opening');
-      await luna.sessions.open(copy.uid);
+      onStep('Opening. Loading every plugin can take a minute');
+      await AddOnLogic.openAndWait(luna, copy.uid);
       return 'opened';
     }
 
@@ -111,12 +124,12 @@ const AddOnLogic = {
       () => AddOnLogic.copyRow(luna),
     );
 
-    onStep('Opening');
+    onStep('Opening. Loading every plugin can take a minute');
     if (made) {
-      await luna.sessions.open(made.uid);
+      await AddOnLogic.openAndWait(luna, made.uid);
       return 'opened';
     }
-    if (luna.sessions.current()?.sessionPackageUid?.value !== uid) await luna.sessions.open(uid);
+    if (luna.sessions.current()?.sessionPackageUid?.value !== uid) await AddOnLogic.openAndWait(luna, uid);
     return 'opened-original';
   },
 };
