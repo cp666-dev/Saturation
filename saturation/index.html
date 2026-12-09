@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Saturation by Grieves</title>
+  <style>
+    :root { color-scheme: dark; --bg: #1b1b1b; --panel: #232323; --line: #333; --ink: #e8e8e8; --muted: #8c8c8c; --gold: #f7c449; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--ink); font: 13px/1.5 -apple-system, "Helvetica Neue", Helvetica, sans-serif; -webkit-font-smoothing: antialiased; }
+    main { max-width: 440px; margin: 0 auto; padding: 32px 28px; }
+    .eyebrow { font-size: 10px; font-weight: 600; letter-spacing: .14em; text-transform: uppercase; color: var(--muted); margin: 0 0 6px; }
+    h1 { font-size: 26px; font-weight: 600; letter-spacing: -.01em; margin: 0; }
+    .by { color: var(--muted); margin: 2px 0 0; }
+    .meta { display: flex; gap: 18px; margin: 18px 0 22px; padding: 12px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+    .meta b { display: block; color: var(--ink); font-weight: 500; font-size: 13px; }
+    button { font: inherit; font-weight: 600; border-radius: 3px; padding: 9px 16px; cursor: pointer; border: 1px solid var(--line); background: var(--panel); color: var(--ink); }
+    button:hover { border-color: #4a4a4a; }
+    button.primary { width: 100%; background: var(--gold); border-color: var(--gold); color: #1b1b1b; }
+    button.primary:hover { filter: brightness(1.06); }
+    button:disabled { opacity: .5; cursor: default; }
+    .row { display: flex; gap: 8px; margin-top: 8px; }
+    .row button { flex: 1; }
+    #status { min-height: 20px; margin: 10px 0 0; color: var(--muted); font-size: 12px; }
+    #status.ok { color: var(--ink); }
+    .card { background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 14px 16px; margin-top: 14px; }
+    .card p { margin: 0 0 10px; }
+    .card p:last-child { margin: 0; }
+    ol { margin: 26px 0 0; padding: 0; list-style: none; counter-reset: s; }
+    ol li { counter-increment: s; display: grid; grid-template-columns: 22px 1fr; gap: 6px; margin-bottom: 12px; color: var(--muted); }
+    ol li::before { content: counter(s); font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
+    ol li b { color: var(--ink); font-weight: 500; }
+    details { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 12px; color: var(--muted); }
+    summary { cursor: pointer; color: var(--ink); font-weight: 500; list-style: none; }
+    summary::after { content: "Show"; float: right; color: var(--muted); font-weight: 400; }
+    details[open] summary::after { content: "Hide"; }
+    details ul { columns: 2; column-gap: 16px; padding: 0; margin: 10px 0 0; list-style: none; font-size: 12px; }
+    details li { break-inside: avoid; padding: 1px 0; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <p class="eyebrow">LUNA Session</p>
+    <h1>Saturation</h1>
+    <p class="by">by Grieves</p>
+
+    <div class="meta">
+      <div><b>33</b>tracks</div>
+      <div><b>37</b>plugins</div>
+      <div><b>Neve</b>summing</div>
+      <div><b>Studer A800</b>tape</div>
+    </div>
+
+    <section id="idle">
+      <button class="primary" id="open">Open Session</button>
+    </section>
+
+    <section id="confirm" class="card hidden">
+      <p>Opening Saturation closes <b id="current-name">your session</b>. Save it first?</p>
+      <div class="row">
+        <button id="save-open">Save and Open</button>
+        <button id="just-open">Don't Save</button>
+        <button id="cancel">Cancel</button>
+      </div>
+    </section>
+
+    <p id="status"></p>
+
+    <section id="manual" class="card hidden">
+      <p>LUNA didn't open the session automatically. You can open it yourself:</p>
+      <p>1. Click <b>Show Session File</b> and copy the <b>.luna</b> folder to your Music folder.<br>
+         2. In LUNA, choose <b>File &gt; Open</b> and pick the copy.</p>
+      <button id="reveal">Show Session File</button>
+    </section>
+
+    <ol>
+      <li><span><b>Click Open Session.</b> If you have a session open, you'll be asked to save it first.</span></li>
+      <li><span><b>The session opens as Grieves left it</b>, mix, plugins and all. A copy is saved to your LUNA sessions as <b>Saturation by Grieves</b>, so you can reopen it any time from the Sessions list.</span></li>
+      <li><span><b>That's it.</b> You only need this once. Remove it in <b>Settings &gt; Add Ons</b> whenever you like.</span></li>
+    </ol>
+
+    <details>
+      <summary>Plugins in this session</summary>
+      <p>Plugins you don't own open as missing and stay silent. Everything else plays as mixed.</p>
+      <ul>
+        <li>1176 Rev A</li><li>1176AE</li><li>1176LN Rev E</li><li>API 2500</li><li>dbx 160</li>
+        <li>Galaxy Tape Echo</li><li>LA-2A Silver</li><li>Little Labs VOG</li><li>Manley Massive Passive MST</li>
+        <li>Manley Variable Mu</li><li>Manley VOXBOX</li><li>Minimoog</li><li>Neve Summing</li>
+        <li>Oxide Tape Recorder</li><li>Pure Plate Reverb</li><li>Shape</li><li>SSL G Bus Compressor</li>
+        <li>Studer A800</li><li>UAD bx_digital V3</li><li>UAD bx_saturator V2</li><li>UAD Cambridge</li>
+        <li>UAD EP-34 Tape Echo</li><li>UAD Maag EQ4</li><li>UAD Neve 33609</li><li>UAD Ocean Way Studios</li>
+        <li>UAD Oxford EQ</li><li>UAD Oxford Limiter</li><li>UAD Precision Channel Strip</li>
+        <li>UAD Precision De-Esser</li><li>UAD Precision Delay Mod</li><li>UAD Precision Enhancer Hz</li>
+        <li>UAD Precision Limiter</li><li>UAD Pultec-Pro Legacy</li><li>UAD SSL G Bus Legacy</li>
+        <li>UAD Teletronix LA-2A Legacy</li><li>UAD UA 1176LN Legacy</li><li>UAD Valley People Dyna-mite</li>
+      </ul>
+    </details>
+  </main>
+  <script src="vendor/luna.global.js"></script>
+  <script src="logic.js"></script>
+  <script src="main.js"></script>
+</body>
+</html>
