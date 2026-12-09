@@ -66,6 +66,8 @@ const AddOnLogic = {
     } catch (e) {
       if (!(await AddOnLogic.waitFor(isOpen, ms, 1000))) throw e;
     }
+    // LUNA loads the session but leaves the main window on its home page: show the timeline.
+    await luna.gui.setPage?.('timeline').catch(() => {});
   },
 
   /** The user's copy, if an earlier unpack made one. */
