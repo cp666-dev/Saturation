@@ -16,29 +16,34 @@ function fakeLuna({ accepts = () => true, rows = [], current } = {}) {
       calls.push([name, payload]);
       if (!accepts(name, payload)) throw new Error('bad request');
       if (name === 'add_session_to_ws') rows.push({ uid: UID, name: 'Grieves - Saturation - FULL Version' });
-      if (name === 'duplicate_session') rows.push({ uid: 'copy1', name: payload.name });
-      return null;
+      if (name === 'duplicate_session') {
+        rows.push({ uid: 'copy1', name: payload.name });
+        return { session_package_uid: 'copy1', path: '/Music/x.luna' };
+      }
+      return { uid: UID };
     },
   };
   const luna = {
     workspace: { query: async () => rows },
     sessions: { ...node, current: () => current, open: async (uid) => opened.push(uid) },
-    gui: node,
+    gui: { ...node, addOns: { items: [{ id: 'com.cp.saturation-grieves', icon: { value: '/AO/Sat/icon.png' } }] } },
   };
   return { luna, calls, opened, rows };
 }
 
 describe('Saturation by Grieves', () => {
-  it('finds the bundled package next to the page', () => {
-    expect(logic.packagePath('file:///Library/Add%20Ons/Saturation/index.html?port=1'))
-      .toBe('/Library/Add Ons/Saturation/session/Grieves - Saturation - FULL Version.luna');
+  it('finds the bundled package in the install folder LUNA reports', async () => {
+    expect(await logic.packagePath(fakeLuna().luna)).toBe('/AO/Sat/session/Grieves - Saturation - FULL Version.luna');
   });
 
   it('adds, copies and opens the copy', async () => {
-    const f = fakeLuna({ accepts: (n, p) => n !== 'duplicate_session' || 'session_package_uid' in p });
+    const f = fakeLuna();
     expect(await logic.unpack(f.luna, '/x.luna')).toBe('opened');
     expect(f.opened).toEqual(['copy1']);
-    expect(f.calls.map((c) => c[0])).toEqual(['add_session_to_ws', 'duplicate_session']);
+    expect(f.calls).toEqual([
+      ['add_session_to_ws', { path: '/x.luna' }],
+      ['duplicate_session', { session_package_uid: UID, name: 'Saturation by Grieves' }],
+    ]);
   });
 
   it('reopens an earlier copy without adding it again', async () => {
@@ -58,5 +63,5 @@ describe('Saturation by Grieves', () => {
   it('falls back to manual steps when LUNA takes nothing', async () => {
     const f = fakeLuna({ accepts: () => false });
     expect(await logic.unpack(f.luna, '/x.luna')).toBe('manual');
-  });
+  }, 10000);
 });

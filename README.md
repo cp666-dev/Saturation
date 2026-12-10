@@ -20,7 +20,7 @@ user to Save As; if LUNA takes nothing it shows the file in Finder with manual s
 
 ## Live check (before release)
 
-Those three engine commands are not in the SDK and their payloads are guesses. With LUNA
+The engine commands are not in the SDK; their payloads were checked live (see logic.js). With LUNA
 running, install the `.lunaaddon`, click Open Session and confirm:
 
 1. It opens, and a "Saturation by Grieves" session appears in the Sessions list.

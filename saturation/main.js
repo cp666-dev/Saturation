@@ -6,8 +6,8 @@ const status = (text, ok = false) => {
   $('status').textContent = text;
   $('status').classList.toggle('ok', ok);
 };
-const path = AddOnLogic.packagePath(location.href);
 let luna;
+let path;
 
 const DONE = {
   opened: 'Opened. Find it any time in your Sessions as Saturation by Grieves.',
@@ -62,6 +62,7 @@ async function connect() {
     }
   }
   await luna.sessions.ready();
+  path = await AddOnLogic.packagePath(luna);
   status('');
   $('open').disabled = false;
 }

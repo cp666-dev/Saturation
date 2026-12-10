@@ -4,23 +4,34 @@
 // the workspace, then copies it into the user's own sessions and opens the copy, so the
 // session stays after this Add On is removed.
 //
-// UNVERIFIED: add_session_to_ws, open_session_from_disk and duplicate_session are in LUNA's
-// engine tree but not in the SDK, and their payloads are not documented. Each step tries the
-// likely payloads and checks the result itself, because LUNA can answer null either way
-// (fact 71). Confirm against a running LUNA before release (README, "Live check").
+// add_session_to_ws ({ path } -> { uid }) and duplicate_session ({ session_package_uid, name }
+// -> { session_package_uid, path }) are in LUNA's engine but not the SDK; both checked live
+// against LUNA 3.1 on 2026-12-10. open_session_from_disk takes no path: it only shows LUNA's
+// open dialog, so it is not used.
 
 const SESSION = {
   packageUid: 'df3f583e97f1494dab2c5b4387f19dcd',
   folder: 'session/Grieves - Saturation - FULL Version.luna',
   copyName: 'Saturation by Grieves',
+  addOnId: 'com.cp.saturation-grieves',
 };
 
 const AddOnLogic = {
   SESSION,
 
-  /** Absolute path of the bundled session package, from this page's file:// URL. */
-  packagePath(href) {
-    return decodeURIComponent(new URL(SESSION.folder, href).pathname);
+  /**
+   * Absolute path of the bundled session package. Pages are served from ua-content://, so the
+   * page URL says nothing about the disk: LUNA's record of this Add On gives its icon's path,
+   * which sits in the install folder.
+   */
+  async packagePath(luna) {
+    let dir = '/Library/Application Support/Universal Audio/LUNA/Add Ons/Saturation by Grieves';
+    try {
+      await luna.gui.addOns.load?.();
+      const icon = luna.gui.addOns.items.find((a) => a.id === SESSION.addOnId)?.icon?.value;
+      if (icon) dir = icon.slice(0, icon.lastIndexOf('/'));
+    } catch {}
+    return `${dir}/${SESSION.folder}`;
   },
 
   /** Poll fn until it returns something truthy, or give up with undefined. */
@@ -39,20 +50,6 @@ const AddOnLogic = {
 
   async rowByName(luna, name, notUid) {
     return (await luna.workspace.query()).find((r) => r.name === name && r.uid !== notUid && r.online !== false);
-  },
-
-  /** Try each command and payload in turn until check() sees the result. */
-  async attempt(luna, tries, check) {
-    for (const [node, name, payload] of tries) {
-      try {
-        await node.command(name, payload);
-      } catch {
-        continue;
-      }
-      const hit = await AddOnLogic.waitFor(check, 4000);
-      if (hit) return hit;
-    }
-    return undefined;
   },
 
   /**
@@ -115,42 +112,22 @@ const AddOnLogic = {
 
     onStep('Adding the session to LUNA');
     const uid = SESSION.packageUid;
-    const keys = ['path', 'session_path', 'file_path'];
-    let original = await AddOnLogic.rowByUid(luna, uid);
-    if (!original) {
-      original = await AddOnLogic.attempt(
-        luna,
-        keys.map((k) => [luna.sessions, 'add_session_to_ws', { [k]: path }]),
-        () => AddOnLogic.rowByUid(luna, uid),
-      );
-    }
-    if (!original) {
-      // Some builds only open from disk; that also adds the package to the workspace.
-      const opened = await AddOnLogic.attempt(
-        luna,
-        keys.map((k) => [luna.gui, 'open_session_from_disk', { [k]: path }]),
-        async () => luna.sessions.current()?.sessionPackageUid?.value === uid || AddOnLogic.rowByUid(luna, uid),
-      );
-      if (!opened) return 'manual';
+    if (!(await AddOnLogic.rowByUid(luna, uid))) {
+      await luna.sessions.command('add_session_to_ws', { path }).catch(() => {});
+      if (!(await AddOnLogic.waitFor(() => AddOnLogic.rowByUid(luna, uid), 5000))) return 'manual';
     }
 
     onStep('Copying it to your sessions');
-    const made = await AddOnLogic.attempt(
-      luna,
-      [
-        [luna.sessions, 'duplicate_session', { session_package_uid: uid, name: SESSION.copyName }],
-        [luna.sessions, 'duplicate_session', { uid, name: SESSION.copyName }],
-        [luna.sessions, 'duplicate_session', { session_uid: uid, name: SESSION.copyName }],
-      ],
-      () => AddOnLogic.copyRow(luna),
-    );
+    const made = await luna.sessions
+      .command('duplicate_session', { session_package_uid: uid, name: SESSION.copyName })
+      .catch(() => undefined);
 
     onStep('Opening. Loading every plugin can take a minute');
-    if (made) {
-      await AddOnLogic.openAndWait(luna, made.uid);
+    if (made?.session_package_uid) {
+      await AddOnLogic.openAndWait(luna, made.session_package_uid);
       return 'opened';
     }
-    if (luna.sessions.current()?.sessionPackageUid?.value !== uid) await AddOnLogic.openAndWait(luna, uid);
+    await AddOnLogic.openAndWait(luna, uid);
     return 'opened-original';
   },
 };
