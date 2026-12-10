@@ -36,6 +36,12 @@ describe('Saturation by Grieves', () => {
     expect(await logic.packagePath(fakeLuna().luna)).toBe('/AO/Sat/session/Grieves - Saturation - FULL Version.luna');
   });
 
+  it('builds a Windows path from a Windows icon path', async () => {
+    const f = fakeLuna();
+    f.luna.gui.addOns.items[0].icon.value = 'C:\\ProgramData\\Add Ons\\Sat\\icon.png';
+    expect(await logic.packagePath(f.luna)).toBe('C:\\ProgramData\\Add Ons\\Sat\\session\\Grieves - Saturation - FULL Version.luna');
+  });
+
   it('adds, copies and opens the copy', async () => {
     const f = fakeLuna();
     expect(await logic.unpack(f.luna, '/x.luna')).toBe('opened');

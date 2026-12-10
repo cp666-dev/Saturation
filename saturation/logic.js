@@ -26,12 +26,18 @@ const AddOnLogic = {
    */
   async packagePath(luna) {
     let dir = '/Library/Application Support/Universal Audio/LUNA/Add Ons/Saturation by Grieves';
+    let sep = '/';
     try {
       await luna.gui.addOns.load?.();
       const icon = luna.gui.addOns.items.find((a) => a.id === SESSION.addOnId)?.icon?.value;
-      if (icon) dir = icon.slice(0, icon.lastIndexOf('/'));
+      // Windows reports C:\...\icon.png: cut at either separator and keep the one it uses.
+      const cut = Math.max(icon?.lastIndexOf('/') ?? -1, icon?.lastIndexOf('\\') ?? -1);
+      if (cut > 0) {
+        dir = icon.slice(0, cut);
+        sep = icon[cut];
+      }
     } catch {}
-    return `${dir}/${SESSION.folder}`;
+    return `${dir}${sep}${SESSION.folder.split('/').join(sep)}`;
   },
 
   /** Poll fn until it returns something truthy, or give up with undefined. */
