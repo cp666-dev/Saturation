@@ -11,7 +11,6 @@ let path;
 
 const DONE = {
   opened: 'Opened. Find it any time in your Sessions as Saturation by Grieves.',
-  'opened-original': 'Opened. Choose File > Save As to keep your own copy before removing this Add On.',
 };
 
 async function run(saveCurrent) {
@@ -37,7 +36,7 @@ async function run(saveCurrent) {
 
 $('open').onclick = () => {
   const current = luna?.sessions.current();
-  if (!current || current.sessionPackageUid?.value === AddOnLogic.SESSION.packageUid) return run(false);
+  if (!current || current.name?.value === AddOnLogic.SESSION.copyName) return run(false);
   $('current-name').textContent = current.name.value ?? 'your session';
   show('idle', false);
   show('confirm', true);

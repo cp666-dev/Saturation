@@ -5,18 +5,17 @@ with one click, mix and plugin state intact.
 
 ## Build
 
-The session (900 MB) is not in git. `tools/pack.sh` copies it into `saturation/session/`
-(leaving out `renders/`, which LUNA rebuilds) and builds `saturation/saturation.lunaaddon`
-(about 165 MB):
+The session template (73 MB) is not in git. `tools/pack.sh` copies it into
+`saturation/session/` and builds `saturation/saturation.lunaaddon`:
 
-    nvm use 22 && tools/pack.sh ["/path/to/Session.luna"]
+    nvm use 22 && tools/pack.sh ["/path/to/Session.lunatemplate"]
 
 ## How unpacking works
 
-`saturation/logic.js`: add the bundled package to LUNA's workspace (`add_session_to_ws`,
-else `open_session_from_disk`), copy it into the user's sessions as "Saturation by Grieves"
-(`duplicate_session`), open the copy. If the copy fails it opens the original and tells the
-user to Save As; if LUNA takes nothing it shows the file in Finder with manual steps.
+`saturation/logic.js`: add the bundled `.lunatemplate` to LUNA (`add_session_to_ws { path }`),
+make a session from it called "Saturation by Grieves" in the user's sessions folder
+(`createFromTemplate`), which opens it, then switch to the timeline. If LUNA takes nothing it
+shows the file with manual steps.
 
 ## Live check (before release)
 
