@@ -35,6 +35,10 @@
     details[open] summary::after { content: "Hide"; }
     details ul { columns: 2; column-gap: 16px; padding: 0; margin: 10px 0 0; list-style: none; font-size: 12px; }
     details li { break-inside: avoid; padding: 1px 0; }
+    .legal { max-height: 132px; overflow-y: auto; margin: 0 0 12px; padding: 12px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; font-size: 11px; line-height: 1.55; color: var(--muted); }
+    .legal b { color: var(--ink); font-weight: 600; }
+    .agree { display: flex; gap: 10px; align-items: flex-start; margin: 0 0 14px; cursor: pointer; user-select: none; }
+    .agree input { margin: 2px 0 0; accent-color: var(--gold); width: 14px; height: 14px; flex: none; cursor: pointer; }
     .hidden { display: none; }
   </style>
 </head>
@@ -52,6 +56,10 @@
     </div>
 
     <section id="idle">
+      <div class="legal" tabindex="0" aria-label="Ownership of materials">
+        <b>OWNERSHIP OF MATERIALS.</b> BY ACCESSING THE RECORDED MATERIALS, YOU ACKNOWLEDGE AND AGREE THAT: (A) NEITHER YOU NOR UA OWN THE COMPOSITION OR THE MASTER (OR ANY PORTION OF EITHER), (B) UA HAS AGREED WITH THE OWNER(S) OF THE COMPOSITION AND MASTER TO DISABLE ACCESS TO THE RECORDED MATERIAL AFTER A FINITE PERIOD OF TIME, (C) YOUR LICENSE RIGHTS ARE ONLY FOR NON-COMMERCIAL PURPOSES AND WILL TERMINATE AT THE END OF SUCH PERIOD, AND (D) PART OR THE ENTIRETY OF THIS MATERIAL CANNOT BE SHARED OR POSTED PUBLICLY.
+      </div>
+      <label class="agree"><input type="checkbox" id="agree"> <span>I have read and agree to the terms above.</span></label>
       <button class="primary" id="open">Open Session</button>
     </section>
 
@@ -74,7 +82,7 @@
     </section>
 
     <ol>
-      <li><span><b>Click Open Session.</b> If you have a session open, you'll be asked to save it first.</span></li>
+      <li><span><b>Tick that you agree to the terms, then click Open Session.</b> If you have a session open, you'll be asked to save it first.</span></li>
       <li><span><b>The session opens as Grieves left it</b>, mix, plugins and all. A copy is saved to your LUNA sessions as <b>Saturation by Grieves</b>, so you can reopen it any time from the Sessions list.</span></li>
       <li><span><b>That's it.</b> You only need this once. Remove it in <b>Settings &gt; Add Ons</b> whenever you like.</span></li>
     </ol>

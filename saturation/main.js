@@ -30,11 +30,15 @@ async function run(saveCurrent) {
     status(`Something went wrong: ${e.message}`);
     show('manual', true);
   } finally {
-    $('open').disabled = false;
+    $('open').disabled = !$('agree').checked;
   }
 }
 
+$('agree').onchange = () => {
+  $('open').disabled = !luna || !$('agree').checked;
+};
 $('open').onclick = () => {
+  if (!$('agree').checked) return;
   const current = luna?.sessions.current();
   if (!current || current.name?.value === AddOnLogic.SESSION.copyName) return run(false);
   $('current-name').textContent = current.name.value ?? 'your session';
@@ -63,7 +67,7 @@ async function connect() {
   await luna.sessions.ready();
   path = await AddOnLogic.packagePath(luna);
   status('');
-  $('open').disabled = false;
+  $('open').disabled = !$('agree').checked;
 }
 
 connect();

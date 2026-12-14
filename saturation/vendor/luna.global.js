@@ -1655,8 +1655,10 @@ var Luna = (() => {
     return text === "C" ? 0 : Number(text) || 0;
   }
   var CONTROL_VIEWS = /* @__PURE__ */ new Set(["value", "real_value", "normalized_value", "string_value"]);
-  var NULL_STRING_SELECTION = /* @__PURE__ */ new Set(["selection_start", "selection_stop", "selection_tracks", "selection_playlists"]);
+  var NULL_STRING_SELECTION = /* @__PURE__ */ new Set(["selection_start", "selection_stop", "selection_tracks", "selection_playlists", "selection_notes"]);
   var MOCK_CLOCK_MS = 100;
+  var MOCK_GRIDS = /* @__PURE__ */ new Set(["bar", "beat", "ruler", "1_2", "1_4", "1_8", "1_16", "1_32", "1_64"]);
+  var MOCK_GRID_MODIFIERS = /* @__PURE__ */ new Set(["normal", "dotted", "triplet", "swing"]);
   var WAV_HEAD_BYTES = 1 << 20;
   function decodeBase64(encoded) {
     const text = atob(encoded);
@@ -1720,6 +1722,9 @@ var Luna = (() => {
     clockWriting = false;
     holdBatchPushes;
     undoEntryDelayMs;
+    stopSettleMs;
+    /** Per session uid: when its record pass punched in (`Date.now()`), so a take lasts as long as the pass. */
+    punchedAt = /* @__PURE__ */ new Map();
     /** Per session uid: undo entries, newest last, and the ones undone (fact 251). */
     undoStacks = /* @__PURE__ */ new Map();
     /** Control values when a touch began, by control path. */
@@ -1737,6 +1742,7 @@ var Luna = (() => {
       this.chordStructure = options.chordStructure ?? true;
       this.holdBatchPushes = options.holdBatchPushes ?? false;
       this.undoEntryDelayMs = options.undoEntryDelayMs ?? 0;
+      this.stopSettleMs = options.stopSettleMs ?? 0;
       this.nodes.set("/", { properties: /* @__PURE__ */ new Map(), readOnly: /* @__PURE__ */ new Set(), commands: /* @__PURE__ */ new Map(), children: [] });
       this.addNode("/status", { properties: { timeout_ms: 0, version: "mock", name: "LUNA" } });
       this.addNode("/sessions", {
@@ -1755,7 +1761,7 @@ var Luna = (() => {
             const directory = type === "standalone" && body.standalone_id !== void 0 ? `/tmp/standalone/${body.standalone_id}` : body.directory_path ?? "/tmp/Sessions";
             if (engine.has(`/workspace/sessions/${pkg}`)) engine.removeNode(`/workspace/sessions/${pkg}`);
             engine.offlinePackages.delete(pkg);
-            const rowType = type === "template" ? "session_template" : type === "standalone" ? "default" : type;
+            const rowType = type === "template" ? "session_template" : type;
             engine.addPackage(pkg, { name, directoryPath: `${directory}/${name}`, sessionType: rowType, lastOpened: Date.now() });
             engine.addSession(uid, { name, focused: false, packageUid: pkg });
             engine.setValue(`/sessions/${uid}`, "loaded", false);
@@ -1770,6 +1776,7 @@ var Luna = (() => {
             engine.addSession(uid, { name, focused: false, ...body.session_package_uid ? { packageUid: body.session_package_uid } : {} });
             engine.setValue(`/sessions/${uid}`, "loaded", false);
             if (row && engine.has(row)) engine.setValue(row, "last_opened", Date.now());
+            if (row && engine.has(row) && engine.value(row, "session_type") === "standalone") engine.setValue(row, "session_type", "default");
             return { session_uid: uid };
           },
           load_session: (data, engine) => {
@@ -2029,6 +2036,9 @@ var Luna = (() => {
           new: (data, engine) => {
             const body = data ?? {};
             const uid = body.uid ?? `r${engine.children("/renders").length + 1}`;
+            if (body.add_to_session === true && body.session_uid) {
+              engine.renderPlans.set(uid, { sessionUid: body.session_uid, name: body.name ?? "Bounce", fileUids: [...Object.values(body.tracks ?? {}), ...Object.values(body.buses ?? {})] });
+            }
             engine.addNode(`/renders/${uid}`, {
               properties: {
                 uid,
@@ -2049,6 +2059,13 @@ var Luna = (() => {
             const body = data ?? {};
             const path = `/renders/${body.uid}`;
             if (!engine.has(path)) throw new UAError("uasrv.invalid_object", "start: no such render", { cmd: "post", path: "/renders/start" });
+            const plan = engine.renderPlans.get(String(body.uid));
+            if (plan) {
+              const base = `/sessions/${plan.sessionUid}`;
+              const a = engine.value(`${base}/contexts/main`, "selection_start");
+              const b = engine.value(`${base}/contexts/main`, "selection_stop");
+              if (typeof a === "number" && typeof b === "number" && b > a) plan.lengthNs = Math.round((engine.secondsAt(base, b) - engine.secondsAt(base, a)) * 1e9);
+            }
             engine.setValue(path, "state", "running");
             return null;
           },
@@ -3531,8 +3548,11 @@ var Luna = (() => {
       const clean = normalize(nodePath);
       const node = this.nodes.get(clean);
       if (!node) throw new Error(`MockEngine: no node ${nodePath}`);
+      const stopping = property === "playing" && value !== true && node.properties.get("playing") === true && /^\/sessions\/[^/]+$/.test(clean);
+      const stopTick = stopping ? this.stopTickOf(node) : 0;
       node.properties.set(property, value);
       this.push({ path: `${clean === "/" ? "" : clean}/${property}/value`, data: value }, void 0);
+      if (stopping) this.afterStop(clean, stopTick);
       this.clipChanged(clean);
       this.transportChanged(clean, property);
       if (property === "play_start" && /^\/sessions\/[^/]+$/.test(clean) && node.properties.get("playing") !== true) {
@@ -3753,6 +3773,8 @@ var Luna = (() => {
     }
     /** @internal What the last timeline copy or cut put on the clipboard: its length and each track's clips, offset from the range start. */
     timelineClipboard;
+    /** @internal Bounces that add their audio to the session: the sources {@link finishRender} files when one completes (fact 274). */
+    renderPlans = /* @__PURE__ */ new Map();
     /**
      * @internal The edit context's clip commands with focus `timeline` (fact 150), as LUNA does
      * them: on the clips of the selected tracks' active playlists inside the selected range.
@@ -4159,6 +4181,7 @@ var Luna = (() => {
         this.clockWriting = false;
       }
     }
+    /** @internal */
     secondsAt(sessionPath, tick) {
       const beatTicks = 96e9;
       const tempos = this.children(`${sessionPath}/tempo_map`).map((id) => this.nodes.get(`${sessionPath}/tempo_map/${id}`).properties).map((p) => ({ tick: Number(p.get("tick") ?? 0), tempo: Number(p.get("tempo") ?? 120) })).sort((a, b) => a.tick - b.tick);
@@ -4226,6 +4249,12 @@ var Luna = (() => {
       if (options.error !== void 0) this.setValue(path, "error_message", options.error);
       if (options.state) {
         if (options.state === "completed") this.setValue(path, "percent_complete", 100);
+        const plan = this.renderPlans.get(uid);
+        this.renderPlans.delete(uid);
+        if (plan && options.state === "completed") {
+          const pkg = String(this.value(`/sessions/${plan.sessionUid}`, "session_package_uid"));
+          for (const fileUid of plan.fileUids) this.addSource(pkg, fileUid, { name: plan.name, ...plan.lengthNs !== void 0 ? { lengthNs: plan.lengthNs } : {} });
+        }
         this.setValue(path, "state", options.state);
       }
       if (options.remove) this.removeNode(path);
@@ -4637,6 +4666,20 @@ var Luna = (() => {
               ...body.alg_type !== void 0 ? { alg_type: body.alg_type } : {}
             }
           });
+          if (copyPath) {
+            const newPath = `${base}/playlists/${playlist}/clips/${id}`;
+            for (const f of engine.children(`${copyPath}/fades`)) {
+              const props = engine.properties(`${copyPath}/fades/${f}`);
+              if (props["contributor_clip_uid"]) continue;
+              const uid2 = `fade${++engine.fadeCounter}`;
+              engine.addNode(`${newPath}/fades/${uid2}`, { properties: { ...props, uid: uid2, clip_uid: id }, readOnly: ["uid", "clip_uid", "contributor_clip_uid"] });
+            }
+            const moved = start - Number(copied["start"] ?? 0);
+            for (const w of engine.children(`${copyPath}/warps`)) {
+              const props = engine.properties(`${copyPath}/warps/${w}`);
+              engine.addNode(`${newPath}/warps/${engine.nextRow()}`, { properties: { ...props, start: Number(props["start"]) - moved } });
+            }
+          }
           if (clipType === 2) {
             const rows = copyPath && engine.has(`${copyPath}/midi/table`) ? structuredClone(engine.value(`${copyPath}/midi/table`, "row_data")) : EMPTY_MIDI_TABLE();
             engine.addNode(`${base}/playlists/${playlist}/clips/${id}/midi/table`, { properties: { row_data: rows } });
@@ -5087,7 +5130,7 @@ var Luna = (() => {
       this.addNode(`${base}/playlists`);
       this.addNode(`${base}/buses`);
       this.addNode(`${base}/contexts/main`, {
-        properties: { context_type: "main", selection_grouping: true, focus: "tracks", selection_start: null, selection_stop: null, selection_tracks: null, selection_playlists: null, selection_notes: null, last_selected_track: null, pixels_per_tick: 1e-10, timeline_view_start_tick: null, grid_enable: true, grid: "1_4", settings: "{}" }
+        properties: { context_type: "main", selection_grouping: true, focus: "tracks", selection_start: null, selection_stop: null, selection_tracks: null, selection_playlists: null, selection_notes: null, last_selected_track: null, pixels_per_tick: 1e-10, timeline_view_start_tick: null, grid_enable: true, grid: "1_4", grid_modifier: "normal", settings: "{}" }
       });
       this.addNode(`${base}/contexts/main/commands`, {
         commands: {
@@ -6301,6 +6344,9 @@ var Luna = (() => {
       if (name === "solo_mode" && /^\/sessions\/[^/]+$/.test(nodePath) && data !== "latching" && data !== "exclusive") {
         throw new UAError("uasrv.invalid_value", `set ${path}: uasrv.invalid_value`, { cmd: "set", path });
       }
+      if (/^\/sessions\/[^/]+\/contexts\/[^/]+$/.test(nodePath) && (name === "grid" && !MOCK_GRIDS.has(String(data)) || name === "grid_modifier" && !MOCK_GRID_MODIFIERS.has(String(data)))) {
+        throw new UAError("uasrv.invalid_value", `set ${path}: uasrv.invalid_value`, { cmd: "set", path });
+      }
       const isTrack = /^\/sessions\/[^/]+\/tracks\/[^/]+$/.test(nodePath);
       if (isTrack && name === "input_monitor" && data === true && this.value("/preferences", "record_mute") === true) {
         throw new UAError("uasrv.invalid_value", `set ${path}: uasrv.invalid_value`, { cmd: "set", path });
@@ -6316,8 +6362,11 @@ var Luna = (() => {
       }
       if (name === "gain" && typeof data === "number" && /\/playlists\/[^/]+\/clips\/[^/]+$/.test(nodePath)) data = clampClipGain(data);
       if (data === null && NULL_STRING_SELECTION.has(name) && /^\/sessions\/[^/]+\/contexts\/[^/]+$/.test(nodePath)) data = "null";
+      const stopping = name === "playing" && data !== true && node.properties.get("playing") === true && /^\/sessions\/[^/]+$/.test(nodePath);
+      const stopTick = stopping ? this.stopTickOf(node) : 0;
       node.properties.set(name, data);
       this.push({ path: `${nodePath}/${name}/value`, data }, from);
+      if (stopping) this.afterStop(nodePath, stopTick);
       const ctxOf = /^(\/sessions\/[^/]+)\/contexts\/[^/]+$/.exec(nodePath);
       if (name === "selection_grouping" && ctxOf) {
         for (const c of this.children(`${ctxOf[1]}/contexts`)) {
@@ -6378,6 +6427,43 @@ var Luna = (() => {
       }
     }
     /**
+     * LUNA's stop bookkeeping (`Sesn_Session::CheckPlayFromStopLocation`, fact 272), run
+     * `stopSettleMs` after a stop: with `play_from_stop_location` on, the play start moves to
+     * where playback stopped (and the loop marks with it when they are equal, or to the loop start
+     * when it stopped at the loop end); off, the current play start is written again. Either way
+     * `play_start` is pushed. {@link settled} waits for it.
+     */
+    /** Where a playing session's node is about to stop: its live location. */
+    stopTickOf(node) {
+      return Number(node.properties.get("location")?.tick ?? node.properties.get("play_start") ?? 0);
+    }
+    afterStop(sessionPath, stopTick) {
+      this.pendingDeliveries++;
+      const timer = setTimeout(() => {
+        try {
+          if (!this.has(sessionPath) || this.value(sessionPath, "playing") === true) return;
+          const playStart = Number(this.value(sessionPath, "play_start") ?? 0);
+          if (this.value("/preferences", "play_from_stop_location") !== true) {
+            this.setValue(sessionPath, "play_start", playStart);
+            return;
+          }
+          const loopStart = Number(this.value(sessionPath, "loop_start") ?? 0);
+          const loopStop = Number(this.value(sessionPath, "loop_stop") ?? 0);
+          if (loopStart === loopStop) {
+            this.setValue(sessionPath, "play_start", stopTick);
+            this.setValue(sessionPath, "loop_start", stopTick);
+            this.setValue(sessionPath, "loop_stop", stopTick);
+          } else {
+            this.setValue(sessionPath, "play_start", stopTick >= loopStop - 1 ? loopStart : stopTick);
+          }
+        } finally {
+          this.pendingDeliveries--;
+          this.maybeSettled();
+        }
+      }, this.stopSettleMs);
+      timer.unref?.();
+    }
+    /**
      * Model LUNA's record pass (fact 75): arming the session rolls the transport and punches in
      * once any count-in is over; disarming finalizes a take on every armed track, but only when
      * the punch point lay inside the loop marks — outside them LUNA rolls and captures nothing.
@@ -6389,12 +6475,16 @@ var Luna = (() => {
         this.setValue(sessionPath, "punched_in", true);
         const armedTracks2 = this.children(`${sessionPath}/tracks`).filter((t) => this.value(`${sessionPath}/tracks/${t}`, "record_enabled") === true);
         this.recording.set(uid, armedTracks2);
+        this.punchedAt.set(uid, Date.now());
         const punchAt2 = Number(this.value(sessionPath, "play_start") ?? 0);
         for (const track of armedTracks2) this.startRecordTake(sessionPath, track, punchAt2);
         return;
       }
       const armedTracks = this.recording.get(uid) ?? [];
       this.recording.delete(uid);
+      const punchedAt = this.punchedAt.get(uid) ?? Date.now();
+      this.punchedAt.delete(uid);
+      const progress = new Map(armedTracks.map((t) => [t, Number(this.value(`${sessionPath}/record/clips/${t}/rec_${t}`, "stop") ?? 0)]));
       for (const track of armedTracks) {
         const sourceUid = this.value(`${sessionPath}/record/clips/${track}/rec_${track}`, "source_uid");
         this.removeNode(`${sessionPath}/record/clips/${track}`);
@@ -6406,7 +6496,12 @@ var Luna = (() => {
       this.setValue(sessionPath, "punched_in", false);
       this.setValue(sessionPath, "playing", false);
       if (!(punchAt >= loopStart && punchAt < loopStop)) return;
-      for (const track of armedTracks) this.finishTake(uid, track, { startTick: punchAt, stopTick: punchAt + 96e9 * 4 });
+      const elapsed = Math.max(0, (Date.now() - punchedAt) / 1e3);
+      const end = Math.min(this.tickAfter(sessionPath, punchAt, elapsed), loopStop);
+      for (const track of armedTracks) {
+        const stopTick = Math.max(Math.min(progress.get(track) ?? 0, loopStop), end, punchAt + 1);
+        this.finishTake(uid, track, { startTick: punchAt, stopTick: Math.round(stopTick) });
+      }
     }
     /** @internal Tracks armed when each session's record pass began. */
     recording = /* @__PURE__ */ new Map();
@@ -7202,7 +7297,7 @@ var Luna = (() => {
       const output = engine.keepOutput();
       host = {
         version: DEVTOOLS_HOST_VERSION,
-        sdkVersion: "3.1.3.90",
+        sdkVersion: "3.1.3.93",
         engineUrl: engine.engineUrl,
         module: engine.module,
         state: () => engine.state,
@@ -8121,6 +8216,12 @@ var Luna = (() => {
     return `${clock}.${String(frac).padStart(fraction, "0")}`;
   }
 
+  // src/model/once.ts
+  function forgetOnFailure(promise, clear) {
+    promise.catch(() => clear(promise));
+    return promise;
+  }
+
   // src/model/node.ts
   var Node = class {
     /** @internal */
@@ -8138,19 +8239,24 @@ var Luna = (() => {
       return this.path.slice(this.path.lastIndexOf("/") + 1);
     }
     /**
-     * Fetch this node's properties (and child names) once. Later calls return the same promise.
+     * Fetch this node's properties (and child names) once. Later calls return the same promise,
+     * until it rejects: a call after a failed fetch fetches again.
      * Pushes keep the cells current afterwards as long as an ancestor is watched.
      */
     load(options) {
-      if (!this.loading) {
-        this.loading = this.client.store.load(this.path, options).then(() => void 0);
-      }
+      if (!this.loading) this.cacheLoad(this.client.store.load(this.path, options).then(() => void 0));
       return this.loading;
     }
     /** Fetch again, ignoring the once-only cache of {@link load}. */
     reload(options) {
-      this.loading = this.client.store.load(this.path, options).then(() => void 0);
-      return this.loading;
+      return this.cacheLoad(this.client.store.load(this.path, options).then(() => void 0));
+    }
+    /** Keep `load` as what {@link load} returns, until it rejects. */
+    cacheLoad(load) {
+      this.loading = forgetOnFailure(load, (failed) => {
+        if (this.loading === failed) this.loading = void 0;
+      });
+      return load;
     }
     /**
      * Subscribe to this node so its props follow engine pushes, and load it. Nodes under a
@@ -8159,7 +8265,7 @@ var Luna = (() => {
      */
     watch(options = {}) {
       const w = this.client.store.watch(this.path, { ...options.recursive !== void 0 ? { recursive: options.recursive } : {}, load: { flatvalue: true, commands: false } });
-      this.loading ??= w.ready;
+      if (!this.loading) this.cacheLoad(w.ready);
       return w;
     }
     /**
@@ -8363,10 +8469,15 @@ var Luna = (() => {
     }
     /** Fetch the member list (and, with the default `levels: 2`, each member's properties). */
     load() {
-      if (!this.loading) {
-        this.loading = this.client.store.load(this.path, this.loadOptions).then(() => void 0);
-      }
+      if (!this.loading) this.cacheLoad(this.client.store.load(this.path, this.loadOptions).then(() => void 0));
       return this.loading;
+    }
+    /** Keep `load` as what {@link load} returns, until it rejects: a call after a failed read reads again. */
+    cacheLoad(load) {
+      this.loading = forgetOnFailure(load, (failed) => {
+        if (this.loading === failed) this.loading = void 0;
+      });
+      return load;
     }
     /**
      * @internal Treat the folder as loaded by a read of a node above it (a recursive watch), so
@@ -8384,8 +8495,7 @@ var Luna = (() => {
      * await session.tracks.reload();
      */
     async reload() {
-      this.loading = this.client.store.load(this.path, this.loadOptions).then(() => void 0);
-      await this.loading;
+      await this.cacheLoad(this.client.store.load(this.path, this.loadOptions).then(() => void 0));
       this.sync();
     }
     /**
@@ -8404,7 +8514,7 @@ var Luna = (() => {
         ...options.recursive !== void 0 ? { recursive: options.recursive } : {},
         load: this.loadOptions
       });
-      this.loading ??= w.ready;
+      if (!this.loading) this.cacheLoad(w.ready);
       return { ready: w.ready.then(() => {
         this.sync();
       }), release: w.release };
@@ -10112,7 +10222,7 @@ var Luna = (() => {
     async retarget(bus, name = `Retarget ${this.id}`) {
       if (this.list().length === 0) return this.assign(bus);
       const { sessionUid } = this.owner();
-      const session = this.client.sessions.items.byId(sessionUid);
+      const session = this.client.sessions.byId(sessionUid);
       const replace = async () => {
         await this.unassign();
         return this.assign(bus);
@@ -11178,7 +11288,7 @@ var Luna = (() => {
      * copy.trackType.value; // the same as track's
      */
     duplicate(options = {}) {
-      return this.duplicateInto(this.client.sessions.items.member(this.sessionUid).tracks, "duplicate track", options);
+      return this.duplicateInto(this.client.sessions.member(this.sessionUid).tracks, "duplicate track", options);
     }
   };
   function errorProp(source) {
@@ -11258,7 +11368,7 @@ var Luna = (() => {
      */
     async deleteWithContents() {
       this.assertLive();
-      const session = this.client.sessions.items.member(this.sessionUid);
+      const session = this.client.sessions.member(this.sessionUid);
       const doomed = [this.id];
       for (let i = 0; i < doomed.length; i++) {
         for (const ch of [...session.tracks.items, ...session.buses.items]) if (ch.folderUid.value === doomed[i] && !doomed.includes(ch.id)) doomed.push(ch.id);
@@ -11303,11 +11413,11 @@ var Luna = (() => {
      */
     async duplicate(options = {}) {
       if (this.isMaster) throw new UAError("invalid_value", "duplicate(): LUNA does not duplicate the master bus", { path: this.path });
-      return this.duplicateInto(this.client.sessions.items.member(this.sessionUid).buses, "duplicate bus", options);
+      return this.duplicateInto(this.client.sessions.member(this.sessionUid).buses, "duplicate bus", options);
     }
     /** Resolve once none of `ids` is listed as a track or bus of the session. */
     async settleGone(ids, what) {
-      const session = this.client.sessions.items.member(this.sessionUid);
+      const session = this.client.sessions.member(this.sessionUid);
       await settle(() => ids.every((id) => session.tracks.byId(id) === void 0 && session.buses.byId(id) === void 0), what, {
         path: `/sessions/${this.sessionUid}/buses`,
         refresh: () => Promise.all([session.tracks.reload(), session.buses.reload()]).then(() => void 0),
@@ -11317,6 +11427,7 @@ var Luna = (() => {
   };
 
   // src/model/transport.ts
+  var STOP_SETTLE_TIMEOUT_MS = 1e3;
   var Transport = class extends Node {
     /** @internal */
     constructor(client, sessionPath, musical) {
@@ -11449,11 +11560,52 @@ var Luna = (() => {
     play() {
       return this.playing.set(true);
     }
-    stop() {
-      return this.playing.set(false);
+    /**
+     * Stop playback, and resolve once LUNA has finished stopping. A little after a stop (100-200
+     * ms) LUNA writes the play start itself (fact 272): with Settings' "play from stop location"
+     * on, it moves it to where playback stopped. A play start written before that would be
+     * overwritten, so a `playStart.set()` or `play()` sent before LUNA's write would start from
+     * the wrong place. `stop()` therefore waits for that write, at most a second; with the
+     * setting off, LUNA keeps the play start and `stop()` does not wait. Resolves at once when
+     * not playing.
+     *
+     * @example
+     * await t.stop();
+     * await t.playStart.set(8 * Luna.TICKS_PER_BEAT);
+     * await t.play(); // starts from bar 3
+     */
+    async stop() {
+      if (this.playing.value !== true) return this.playing.set(false);
+      await this.stopping(() => this.playing.set(false));
     }
+    /**
+     * @internal Run `stop`, which stops the transport, and wait for LUNA's play start write that
+     * follows a stop (fact 272): at most {@link STOP_SETTLE_TIMEOUT_MS}, and not at all when
+     * "play from stop location" reads off. For a stop {@link stop} does not make itself, such as
+     * the end of a record pass.
+     */
+    async stopping(stop) {
+      const path = `${this.path}/play_start`;
+      let off;
+      let timer;
+      const written = new Promise((resolve) => {
+        off = this.client.store.onEvent((event) => {
+          if (event.path === path) resolve();
+        });
+        timer = setTimeout(resolve, STOP_SETTLE_TIMEOUT_MS);
+      });
+      const moves = this.client.store.load("/preferences", { children: false, commands: false, flatvalue: true, propfilter: ["play_from_stop_location"] }).then(() => this.client.store.cell("/preferences", "play_from_stop_location").value === true).catch(() => void 0);
+      try {
+        await stop();
+        if (await moves !== false) await written;
+      } finally {
+        off?.();
+        if (timer) clearTimeout(timer);
+      }
+    }
+    /** {@link play} when stopped, {@link stop} when playing. */
     toggle() {
-      return this.playing.set(!(this.playing.value ?? false));
+      return this.playing.value === true ? this.stop() : this.play();
     }
     /** Arm and start recording. */
     async record() {
@@ -11632,7 +11784,7 @@ var Luna = (() => {
       this.selectionStop = this.nullableProp("selection_stop");
       this.selectionTracks = this.nullableProp("selection_tracks");
       this.selectionPlaylists = this.nullableProp("selection_playlists");
-      this.selectionNotes = this.writableProp("selection_notes");
+      this.selectionNotes = this.nullableProp("selection_notes");
       this.lastSelectedTrack = this.writableProp("last_selected_track");
       this.collapsedFolders = this.writableProp("collapsed_folders");
       this.pinnedTracks = this.prop("pinned_tracks");
@@ -11641,6 +11793,7 @@ var Luna = (() => {
       this.timelineViewStartTick = this.writableProp("timeline_view_start_tick");
       this.gridEnable = this.writableProp("grid_enable");
       this.grid = this.writableProp("grid");
+      this.gridModifier = this.writableProp("grid_modifier");
       this.linkEditAndPlay = this.writableProp("link_edit_and_play");
       this.selectionGrouping = this.writableProp("selection_grouping");
       this.focus = this.prop("focus");
@@ -11652,7 +11805,7 @@ var Luna = (() => {
     contextType;
     /**
      * Selection range in ticks; `null` when nothing is selected. LUNA reports a cleared selection
-     * property as the string `"null"` (fact 246); these four props read it as `null`.
+     * property as the string `"null"` (fact 246); these props and {@link selectionNotes} read it as `null`.
      */
     selectionStart;
     selectionStop;
@@ -11682,8 +11835,19 @@ var Luna = (() => {
      */
     timelineViewStartTick;
     gridEnable;
-    /** Grid size such as `1_4`, `1_8`, `bar`. */
+    /**
+     * Grid size: one of {@link GridValue}, such as `1_4`, `1_8`, `bar`. `timeline.gridTicks()`
+     * lists its lines.
+     */
     grid;
+    /**
+     * How the grid's note value is played (fact 273): `'normal'`, `'dotted'`, `'triplet'` or
+     * `'swing'`. LUNA rejects any other value with `uasrv.invalid_value`.
+     *
+     * @example
+     * const cuts = session.musical.timeline.gridTicks(start, stop, ctx.grid.value as Luna.GridValue, ctx.gridModifier.value);
+     */
+    gridModifier;
     linkEditAndPlay;
     /**
      * LUNA's selection grouping (Control+G): while on (the default), a control moved on a selected
@@ -12135,13 +12299,24 @@ var Luna = (() => {
      * await clip.midi.ready();
      */
     ready() {
-      this.readyPromise ??= this.seed();
+      this.readyPromise ??= forgetOnFailure(this.seed(), (failed) => {
+        if (this.readyPromise === failed) this.readyPromise = void 0;
+      });
       return this.readyPromise;
     }
     async seed() {
       const cell = this.client.store.cell(this.path, "row_data");
-      this.releases.push(this.client.store.onEvent((event) => this.onEvent(event.path, event.data, event.operation !== void 0)));
-      await this.client.store.load(this.path, { children: false, flatvalue: true, commands: false, propfilter: "row_data" });
+      const tap = this.client.store.onEvent((event) => this.onEvent(event.path, event.data, event.operation !== void 0));
+      this.releases.push(tap);
+      try {
+        await this.client.store.load(this.path, { children: false, flatvalue: true, commands: false, propfilter: "row_data" });
+      } catch (err) {
+        tap();
+        const at = this.releases.indexOf(tap);
+        if (at >= 0) this.releases.splice(at, 1);
+        this.deltas = [];
+        throw err;
+      }
       if (this.disposed) return;
       this.replace(isRowData(cell.value) ? cell.value : { operation: "update", row_ids: [] }, cell.version);
       this.releases.push(
@@ -13156,6 +13331,79 @@ var Luna = (() => {
         flush: () => this.client.store.scheduler.flush()
       });
       return landed();
+    }
+    /**
+     * Copy the part of this segment between `startTick` and `stopTick` to `toTick`, on this
+     * playlist or on another track's: a new clip that plays the same audio, with the clip's
+     * gain, time stretch (warp markers and the stretch of a trimmed clip), length-follows
+     * setting and algorithm, but **no fades**. One undo step. Resolves to the new {@link Clip}
+     * once it is listed with its markers in place.
+     *
+     * The source range comes from {@link Clip.sourceRangeAt}, through the clip's warp markers.
+     * LUNA's copy (`insert_clip` with `clip_uid`) brings every marker but puts them in the wrong
+     * place (fact 275), so the copy's markers are replaced: each marker of the clip strictly
+     * inside the range is set again at the same distance from the copy's start. Exact where the
+     * tempo is the same at both places. Audio and video segments only; others reject with
+     * `unavailable`.
+     *
+     * @example
+     * // Slice bar 3 of what plays on the lane onto another track, at bar 9.
+     * const seg = lane.compiledClips.inOrder().find((s) => s.start.value! <= bar3 && s.stop.value! >= bar4)!;
+     * const slice = await seg.copyRange(bar3, bar4, { trackUid: shuffled.id, toTick: bar9 });
+     */
+    async copyRange(startTick, stopTick, options) {
+      if (this.disposed) throw new UAError("disposed", "the segment is gone", { path: this.path });
+      requireTick(startTick, "startTick");
+      requireTick(stopTick, "stopTick");
+      const toTick = requireTick(options.toTick, "toTick");
+      if (toTick < 0) throw new UAError("out_of_range", "copyRange(): toTick must not be negative", { path: this.path });
+      const segStart = this.start.value;
+      const segStop = this.stop.value;
+      if (segStart === void 0 || segStop === void 0) throw new UAError("unavailable", "copyRange(): the segment's bounds are not loaded yet", { path: this.path });
+      if (!(startTick >= segStart && stopTick <= segStop && startTick < stopTick)) {
+        throw new UAError("out_of_range", `copyRange(): ${startTick}..${stopTick} must be a span inside the segment ${segStart}..${segStop}`, { path: this.path });
+      }
+      const [, , sessionUid, , ownPlaylist] = this.path.split("/");
+      const session = this.client.sessions.member(sessionUid);
+      const clips = session.playlists.member(ownPlaylist).clips;
+      await clips.load();
+      await clips.membersReady();
+      const clip = clips.byId(this.clipUid.value ?? "");
+      if (!clip) throw new UAError("unavailable", "copyRange(): the clip this segment is cut from is not listed", { path: this.path });
+      const { sourceStartNs, sourceStopNs } = await clip.sourceRangeAt(startTick, stopTick);
+      const clipStart = clip.start.value;
+      const markers = clip.warps.markers.map((w) => ({ at: clipStart + w.start - startTick, sourceStart: w.sourceStart })).filter((w) => w.at > 0 && w.at < stopTick - startTick);
+      const fades = await clip.fadeRows();
+      let playlistUid = options.playlistUid;
+      if (playlistUid === void 0 && options.trackUid !== void 0) {
+        await session.tracks.load();
+        playlistUid = session.tracks.byId(options.trackUid)?.playlistUid.value;
+        if (!playlistUid) throw new UAError("not_found", `copyRange(): no track ${options.trackUid} with a playlist in this session`, { path: this.path });
+      }
+      playlistUid ??= ownPlaylist;
+      const length = stopTick - startTick;
+      const post = (command, payload) => this.wire.post(`/sessions/${sessionUid}/${command}`, { session_uid: sessionUid, ...payload });
+      const copy = await session.transaction("Copy Range", async () => {
+        const made2 = await session.insertClip({ playlistUid, copyOf: clip, startTick: toTick, stopTick: toTick + length, sourceStartNs, sourceStopNs });
+        await post("delete_warp", { clip_uid: made2.id, start: -Number.MAX_SAFE_INTEGER, stop: Number.MAX_SAFE_INTEGER, context_type: "main" });
+        for (const w of markers) await post("set_warp", { clip_uid: made2.id, playlist_uid: playlistUid, start: w.at, source_start: w.sourceStart, context_type: "main" });
+        for (const f of fades) {
+          const edge = f.type === "fade_out" ? toTick + length : toTick;
+          await post("contexts/main/commands/delete_fades", { playlist_uid: [playlistUid], start: edge + f.startOffset, stop: edge + f.stopOffset });
+        }
+        return made2;
+      });
+      const lane = session.playlists.member(playlistUid).clips;
+      await settle(() => lane.byId(copy.id) !== void 0, "copy range", { path: this.path, refresh: () => lane.reload(), flush: () => this.client.store.scheduler.flush() });
+      const made = lane.byId(copy.id);
+      await this.client.store.load(made.path, { children: false, commands: false, flatvalue: true });
+      await made.warps.reload();
+      const want = (m) => markers.some((w) => w.at === m.start && w.sourceStart === m.sourceStart);
+      await settle(() => made.warps.markers.length === markers.length && made.warps.markers.every(want), "copy range markers", { path: made.path, refresh: () => made.warps.reload() });
+      const left = await made.fadeRows();
+      if (left.some((f) => f.type === "fade_in" && !f.contributor)) await made.removeFadeIn();
+      if (left.some((f) => f.type === "fade_out" && !f.contributor)) await made.removeFadeOut();
+      return made;
     }
     /**
      * Crossfade from this segment into `next`, the segment that starts where this one stops on
@@ -19342,6 +19590,55 @@ var Luna = (() => {
     formatBarBeat(tick) {
       return formatBarBeat(tick === void 0 ? void 0 : this.barBeat(tick));
     }
+    /**
+     * LUNA's grid lines (fact 273) from `startTick` up to but not including `stopTick`, in tick
+     * order: the cut points for `grid`, which takes the values of `context.grid` (`'bar'`,
+     * `'beat'`, `'1_2'` … `'1_64'`), and `modifier`, those of `context.gridModifier`. As in LUNA,
+     * the lines start again at every bar: a note grid steps from the bar line and the last step is
+     * cut short at the next bar, `'beat'` is the time signature's beat (an eighth in 6/8), and
+     * dotted and triplet change a note grid's step (they leave `'bar'` and `'beat'` alone).
+     * `'swing'` spaces lines as `'triplet'` does, as LUNA's grid does. `'ruler'` follows LUNA's
+     * zoom, so it has no lines of its own: it throws `out_of_range`, as does a span of over
+     * 1,000,000 lines.
+     *
+     * @example
+     * const ctx = session.context;
+     * const cuts = timeline.gridTicks(ctx.selectionStart.value!, ctx.selectionStop.value!, '1_8');
+     * // At the grid the user picked:
+     * timeline.gridTicks(start, stop, ctx.grid.value as Luna.GridValue, ctx.gridModifier.value);
+     */
+    gridTicks(startTick, stopTick, grid, modifier = "normal") {
+      requireTick(startTick, "startTick");
+      requireTick(stopTick, "stopTick");
+      const note = GRID_NOTE_TICKS[grid];
+      if (grid !== "bar" && grid !== "beat" && note === void 0) {
+        throw new UAError("out_of_range", `gridTicks(): grid ${JSON.stringify(grid)} has no lines of its own; give bar, beat or 1_2 to 1_64`);
+      }
+      if (!GRID_MODIFIERS.includes(modifier)) throw new UAError("out_of_range", `gridTicks(): modifier ${JSON.stringify(modifier)} is not one of ${GRID_MODIFIERS.join(", ")}`);
+      const lines = [];
+      if (stopTick <= startTick) return lines;
+      const step = note === void 0 ? void 0 : modifier === "dotted" ? note + note / 2 : modifier === "normal" ? note : note * 2 / 3;
+      for (let bar = this.barBeat(startTick).bar; ; bar++) {
+        const barStart = this.tickAtBar(bar);
+        if (barStart >= stopTick) break;
+        const nextBar = this.tickAtBar(bar + 1);
+        const every = grid === "bar" ? nextBar - barStart : grid === "beat" ? TICKS_PER_BEAT * 4 / this.signatureAtBar(bar).d : step;
+        for (let tick = barStart; tick < nextBar && tick < stopTick; tick += every) {
+          if (tick >= startTick) lines.push(Math.round(tick));
+          if (lines.length > MAX_GRID_LINES) throw new UAError("out_of_range", `gridTicks(): more than ${MAX_GRID_LINES} lines; give a shorter span or a coarser grid`);
+        }
+      }
+      return lines;
+    }
+    /** The time signature in effect at `bar`. */
+    signatureAtBar(bar) {
+      let sig = { tick: 0, bar: 1, n: 4, d: 4 };
+      for (const s of this.sortedSignatures()) {
+        if (s.bar <= bar) sig = s;
+        else break;
+      }
+      return sig;
+    }
     /** Tick at the start of `bar` (1-based). */
     tickAtBar(bar) {
       const sigs = this.sortedSignatures();
@@ -19354,6 +19651,16 @@ var Luna = (() => {
       return sig.tick + (bar - sig.bar) * barTicks;
     }
   };
+  var GRID_NOTE_TICKS = {
+    "1_2": TICKS_PER_BEAT * 2,
+    "1_4": TICKS_PER_BEAT,
+    "1_8": TICKS_PER_BEAT / 2,
+    "1_16": TICKS_PER_BEAT / 4,
+    "1_32": TICKS_PER_BEAT / 8,
+    "1_64": TICKS_PER_BEAT / 16
+  };
+  var GRID_MODIFIERS = ["normal", "dotted", "triplet", "swing"];
+  var MAX_GRID_LINES = 1e6;
   var Musical = class {
     /** @internal */
     constructor(client, sessionPath, sessionUid, transaction = (_name, fn) => fn()) {
@@ -19409,7 +19716,12 @@ var Luna = (() => {
     }
     /** Load the three maps and the Chord ruler. Idempotent. */
     ready() {
-      this.readyPromise ??= Promise.all([this.tempoMap.load(), this.timeSignatures.load(), this.keySignatures.load(), this.chords.load()]).then(() => void 0);
+      this.readyPromise ??= forgetOnFailure(
+        Promise.all([this.tempoMap.load(), this.timeSignatures.load(), this.keySignatures.load(), this.chords.load()]).then(() => void 0),
+        (failed) => {
+          if (this.readyPromise === failed) this.readyPromise = void 0;
+        }
+      );
       return this.readyPromise;
     }
     /**
@@ -19848,7 +20160,7 @@ var Luna = (() => {
       const sessions = this.workspace.client.sessions;
       await sessions.ready();
       const again = () => this.schedule();
-      this.releases.push(sessions.items.onChange(again), sessions.focusedUid.onChange(again));
+      this.releases.push(sessions.onChange(again), sessions.focusedUid.onChange(again));
       await this.refresh();
     }
     get items() {
@@ -19873,7 +20185,7 @@ var Luna = (() => {
       const rows = await this.workspace.recent(this.limit);
       if (this.disposed || generation !== this.generation) return;
       const sessions = this.workspace.client.sessions;
-      await Promise.all(sessions.items.items.map((s) => s.sessionPackageUid.value === void 0 ? this.workspace.client.store.load(s.path, { children: false, commands: false, flatvalue: true }).catch(() => void 0) : void 0));
+      await Promise.all(sessions.items.map((s) => s.sessionPackageUid.value === void 0 ? this.workspace.client.store.load(s.path, { children: false, commands: false, flatvalue: true }).catch(() => void 0) : void 0));
       if (this.disposed || generation !== this.generation) return;
       const next = rows.map((r) => Object.freeze({ ...r, openSessionUid: sessions.byPackageUid(r.uid)?.uid }));
       if (JSON.stringify(next) === JSON.stringify(this.rows)) return;
@@ -20083,6 +20395,7 @@ var Luna = (() => {
   var SESSION_EXCLUDED_NAMES = ["meters"];
   var READ_CONCURRENCY = 4;
   var RECORD_LOOP_MARGIN_TICKS = TICKS_PER_BEAT * 4;
+  var RECORD_STOP_MARGIN_SECONDS = 10;
   var CLIP_PROPS = ["uid", "name", "start", "stop", "source_start", "source_stop", "source_uid", "clip_type", "gain", "bypass", "render_source_uid", "render_state", "midi_source_start"];
   var Session = class extends Node {
     uid;
@@ -20227,15 +20540,19 @@ var Luna = (() => {
      * Idempotent; resolves when the initial state is in the cells.
      */
     ready() {
-      if (!this.readyPromise) {
-        const watch = this.client.store.watch(this.path, { recursive: true, excludedNames: SESSION_EXCLUDED_NAMES, load: false });
-        this.watchRelease = watch.release;
-        this.readyPromise = this.loadTree().catch((err) => {
-          watch.release();
-          throw err;
-        }).then(() => Promise.all([this.tracks.load(), this.buses.load(), this.playlists.load(), this.musical.ready(), this.markers.load(), this.contexts.load(), this.recordTakes.load(), this.client.gui.watchPluginWindows()])).then(() => void 0);
-      }
+      this.readyPromise ??= this.startReady();
       return this.readyPromise;
+    }
+    startReady() {
+      const watch = this.client.store.watch(this.path, { recursive: true, excludedNames: SESSION_EXCLUDED_NAMES, load: false });
+      this.watchRelease = watch.release;
+      const ready = this.loadTree().then(() => Promise.all([this.tracks.load(), this.buses.load(), this.playlists.load(), this.musical.ready(), this.markers.load(), this.contexts.load(), this.recordTakes.load(), this.client.gui.watchPluginWindows()])).then(() => void 0);
+      return forgetOnFailure(ready, (failed) => {
+        if (this.readyPromise !== failed) return;
+        watch.release();
+        if (this.watchRelease === watch.release) this.watchRelease = void 0;
+        this.readyPromise = void 0;
+      });
     }
     /**
      * Read the whole session subtree as {@link ready} needs it, a piece at a time: the session
@@ -21247,6 +21564,34 @@ var Luna = (() => {
       }
     }
     /**
+     * Render `track` (a track or bus) from `startTick` to `stopTick` into a new audio source in
+     * this session, and resolve to it once the render has finished and the workspace lists it
+     * (fact 274). The source is the range's length; no track or clip is made, so pass its `id`
+     * to {@link insertClip} to place it. A wrapper of {@link bounce}: the timeline selection is
+     * set for the render and put back after. A render that is aborted or fails rejects as
+     * `render.done()` does.
+     *
+     * @example
+     * const B = Luna.TICKS_PER_BEAT;
+     * const source = await session.bounceRange({ track: vocal, startTick: 4 * B, stopTick: 12 * B, name: 'Vocal bars 2-3' });
+     * await session.insertClip({ trackUid: copy.id, sourceUid: source.id, startTick: 0, stopTick: 8 * B, sourceStopNs: source.length.value! });
+     */
+    async bounceRange(options) {
+      requireTick(options.startTick, "startTick");
+      requireTick(options.stopTick, "stopTick");
+      if (!(options.stopTick > options.startTick)) throw new UAError("out_of_range", `bounceRange(): stopTick ${options.stopTick} is not after startTick ${options.startTick}`, { path: this.path });
+      const channelUid = typeof options.track === "string" ? options.track : options.track.id;
+      await this.loadSources();
+      const bounceOptions = { channelUids: [channelUid], name: options.name ?? "Bounce", range: { startTick: options.startTick, stopTick: options.stopTick } };
+      if (options.recordPoint !== void 0) bounceOptions.recordPoint = options.recordPoint;
+      if (options.realTime !== void 0) bounceOptions.realTime = options.realTime;
+      const { render, fileUids } = await this.bounce(bounceOptions);
+      await render.done();
+      const source = await this.listedSource(fileUids[0], options.timeoutMs ?? 3e4);
+      if (source.length.value === void 0) await source.reload({ children: false, commands: false, flatvalue: true });
+      return source;
+    }
+    /**
      * LUNA's own export (`export_session`): the whole session's main bus, as an MP3 (44.1 kHz,
      * 320 kbit/s VBR), into the package's `Exported Files` folder, named
      * `<session name> - Main Output.wav` although it is an MP3 (fact 252). The reply carries
@@ -21333,7 +21678,9 @@ var Luna = (() => {
      *
      * LUNA punches in only when the punch point lies inside `loop_start..loop_stop`, looping on
      * or not; outside it the transport rolls, the count-in completes and nothing is captured.
-     * The marks are therefore widened around the punch and put back afterwards.
+     * It also stops capturing at `loop_stop` (fact 271). The marks are therefore widened from the
+     * punch to past the longest take the pass can make (`seconds`, capped by `maxSeconds`, at the
+     * session's tempo), and put back once the transport has stopped.
      *
      * The capture is always stopped and the track disarmed, even on error.
      *
@@ -21366,26 +21713,35 @@ var Luna = (() => {
       await this.client.store.load(this.path, { children: false, commands: false, propfilter: ["play_start", "loop_start", "loop_stop"] });
       const punchAt = options.startTick ?? this.transport.playStart.value ?? 0;
       const loopWas = { start: this.transport.loopStart.value, stop: this.transport.loopStop.value };
+      const maxSeconds = options.maxSeconds ?? 600;
+      const takeEnd = this.tickAfterSeconds(punchAt, Math.min(options.seconds ?? maxSeconds, maxSeconds) + RECORD_STOP_MARGIN_SECONDS);
       let widened = false;
-      if (loopWas.start !== void 0 && loopWas.stop !== void 0 && !(punchAt >= loopWas.start && punchAt < loopWas.stop)) {
-        await this.transport.setLoop(Math.min(loopWas.start, punchAt), Math.max(loopWas.stop, punchAt + RECORD_LOOP_MARGIN_TICKS));
+      if (loopWas.start !== void 0 && loopWas.stop !== void 0 && !(punchAt >= loopWas.start && takeEnd <= loopWas.stop)) {
+        await this.transport.setLoop(Math.min(loopWas.start, punchAt), Math.max(loopWas.stop, takeEnd));
         widened = true;
       }
       const before = new Set(lane.clips.items.map((c) => c.id));
+      let rolled = false;
       try {
         await this.transport.recordEnabled.set(true);
+        rolled = true;
         await settle(() => this.transport.punchedIn.value === true, "punch in", {
           path: this.path,
           timeoutMs: 3e4,
           refresh: () => this.client.store.load(this.path, { children: false, commands: false, propfilter: ["punched_in", "counting_in", "playing"] }),
           flush: () => this.client.store.scheduler.flush()
         });
-        await captureWindow(options.seconds, options.maxSeconds ?? 600, options.signal);
+        await captureWindow(options.seconds, maxSeconds, options.signal);
       } finally {
-        await this.transport.recordEnabled.set(false).catch(() => {
+        const stop = async () => {
+          await this.transport.recordEnabled.set(false).catch(() => {
+          });
+          await this.transport.playing.set(false).catch(() => {
+          });
+        };
+        if (rolled) await this.transport.stopping(stop).catch(() => {
         });
-        await this.transport.playing.set(false).catch(() => {
-        });
+        else await stop();
         await track.recordEnabled.set(false).catch(() => {
         });
         await this.client.store.load(track.path, { children: false, commands: false, propfilter: ["record_enabled", "record_mute", "input_monitor", "input_monitor_state"] }).catch(() => {
@@ -21415,6 +21771,15 @@ var Luna = (() => {
       const sourceUid = take.sourceUid.value;
       if (sourceUid) await this.listedSource(sourceUid, 8e3).catch(() => void 0);
       return take;
+    }
+    /**
+     * The tick `seconds` after `tick` at the session's tempo. Before the tempo map is loaded, a
+     * fast 999 BPM, so a span measured with it is never too short.
+     */
+    tickAfterSeconds(tick, seconds) {
+      const timeline = this.musical.timeline;
+      if (timeline.tempoLoaded) return Math.ceil(timeline.tickAtSeconds(timeline.seconds(tick) + seconds));
+      return tick + secondsToTicks(seconds, 999);
     }
     /** Close this session. */
     close() {
@@ -21505,9 +21870,12 @@ var Luna = (() => {
     });
     return uuid.replaceAll("-", "");
   }
+  var LEGACY_ITEMS_MEMBERS = ["byId", "member", "onChange", "onAnyChange", "load", "reload", "watch", "membersReady"];
   var Sessions = class extends Node {
-    /** Open sessions. */
-    items;
+    /** The open sessions' Collection. */
+    list;
+    /** {@link items} for the list it was made from, so the array stays the same until the list changes. */
+    itemsCache;
     /**
      * Uid of the focused session, writable; `null` when no session is open (LUNA reports 32
      * zeros then, fact 245).
@@ -21522,16 +21890,85 @@ var Luna = (() => {
     /** @internal */
     constructor(client) {
       super(client, "/sessions");
-      this.items = new Collection(client, "/sessions", (_path, uid) => new Session(client, uid), { levels: 1, commands: false, flatvalue: true });
+      this.list = new Collection(client, "/sessions", (_path, uid) => new Session(client, uid), { levels: 1, commands: false, flatvalue: true });
       const rawFocus = this.writableProp("focused_session");
       this.focusedUid = writable(
         derived([rawFocus], () => rawFocus.value === NO_SESSION_UID ? null : rawFocus.value),
         (uid) => rawFocus.set(uid)
       );
-      this.focused = derived([this.focusedUid, this.items], () => {
+      this.focused = derived([this.focusedUid, this.list], () => {
         const uid = this.focusedUid.value;
-        return uid ? this.items.byId(uid) : void 0;
+        return uid ? this.list.byId(uid) : void 0;
       });
+    }
+    /**
+     * The open sessions, in LUNA's order. Read after {@link ready}.
+     *
+     * @example
+     * luna.sessions.items.map((s) => s.name.value);
+     */
+    get items() {
+      const from = this.list.items;
+      if (this.itemsCache?.from === from) return this.itemsCache.items;
+      const items = [...from];
+      const list = this.list;
+      const extra = {
+        items: { get: () => list.items },
+        value: { get: () => list.items }
+      };
+      for (const name of LEGACY_ITEMS_MEMBERS) {
+        const fn = list[name];
+        extra[name] = { value: (...args) => fn.apply(list, args) };
+      }
+      Object.defineProperties(items, extra);
+      Object.freeze(items);
+      const result = items;
+      this.itemsCache = { from, items: result };
+      return result;
+    }
+    /** The open sessions, as {@link items}: what makes `luna.sessions` a `Luna.List`. */
+    get value() {
+      return this.list.items;
+    }
+    /**
+     * The open session with uid `id`, or `undefined`.
+     *
+     * @example
+     * const s = luna.sessions.byId(uid);
+     */
+    byId(id) {
+      return this.list.byId(id);
+    }
+    /** The Session for uid `id`, made now if LUNA has not listed it yet (see `Collection.member`). */
+    member(id) {
+      return this.list.member(id);
+    }
+    /**
+     * Called when a session opens or closes.
+     *
+     * @example
+     * luna.sessions.onChange(() => render(luna.sessions.items));
+     */
+    onChange(listener) {
+      return this.list.onChange(listener);
+    }
+    /**
+     * Called when a session opens or closes, or when any of the named props of an open session
+     * changes (see `Collection.onAnyChange`).
+     *
+     * @example
+     * luna.sessions.onAnyChange(() => render(luna.sessions.items), { props: ['name'] });
+     */
+    onAnyChange(listener, options = {}) {
+      return this.list.onAnyChange(listener, options);
+    }
+    /** Resolves once every open session's own properties have been read. */
+    membersReady() {
+      return this.list.membersReady();
+    }
+    /** Read the list of open sessions again, ignoring what {@link ready} read. */
+    reloadList() {
+      return this.list.reload();
     }
     /**
      * Subscribe to `/sessions` and load the list, with each open session's own properties
@@ -21541,14 +21978,19 @@ var Luna = (() => {
     ready() {
       if (!this.readyPromise) {
         const watch = this.client.store.watch("/sessions", { load: { flatvalue: true, commands: false } });
-        this.readyPromise = watch.ready.then(async () => {
-          this.items.refresh();
-          await Promise.all(this.items.items.map((s) => this.readHeader(s)));
-          this.items.onChange(() => {
-            for (const s of this.items.items) void this.readHeader(s);
+        const ready = watch.ready.then(async () => {
+          this.list.refresh();
+          await Promise.all(this.list.items.map((s) => this.readHeader(s)));
+          this.list.onChange(() => {
+            for (const s of this.list.items) void this.readHeader(s);
             this.refreshFocus();
           });
           this.isReady = true;
+        });
+        this.readyPromise = forgetOnFailure(ready, (failed) => {
+          if (this.readyPromise !== failed) return;
+          watch.release();
+          this.readyPromise = void 0;
         });
       }
       return this.readyPromise;
@@ -21560,7 +22002,7 @@ var Luna = (() => {
      */
     refreshFocus() {
       const uid = this.focusedUid.value;
-      if (!uid || this.items.byId(uid)) return;
+      if (!uid || this.list.byId(uid)) return;
       void this.client.store.load(`${this.path}/focused_session`).catch(() => void 0);
     }
     headers = /* @__PURE__ */ new WeakSet();
@@ -21589,7 +22031,7 @@ var Luna = (() => {
     byPackageUid(packageUid) {
       const want = normalizePackageUid(packageUid);
       if (!want) return void 0;
-      return this.items.items.find((s) => normalizePackageUid(s.sessionPackageUid.value) === want);
+      return this.list.items.find((s) => normalizePackageUid(s.sessionPackageUid.value) === want);
     }
     /**
      * Switch to the session of a package if it is open, else open it: the "open this" of a
@@ -21618,7 +22060,7 @@ var Luna = (() => {
      * if (!session) console.log('no session open');
      */
     current() {
-      const session = this.focused.value ?? this.items.items[0];
+      const session = this.focused.value ?? this.list.items[0];
       if (!session && !this.isReady && !this.warnedNotReady) {
         this.warnedNotReady = true;
         this.client.log("warn", "luna.sessions.current() was called before luna.sessions.ready() resolved, so it reads undefined even if a session is open. Call await luna.sessions.ready() first, or use await luna.session().");
@@ -21683,7 +22125,7 @@ var Luna = (() => {
       await this.post("load_session", { session_uid: uid });
       await this.ready();
       await this.client.store.load("/sessions", { flatvalue: true, commands: false });
-      const session = this.items.byId(uid) ?? new Session(this.client, uid);
+      const session = this.list.byId(uid) ?? new Session(this.client, uid);
       await session.ready();
       if (session.loaded.value !== true) {
         await new Promise((resolve, reject) => {
@@ -22355,7 +22797,7 @@ var Luna = (() => {
               stopFocus();
               resolve(found);
             };
-            const stopItems = this.sessions.items.onChange(check);
+            const stopItems = this.sessions.onChange(check);
             const stopFocus = this.sessions.focused.onChange(check);
             check();
           }),
@@ -22674,7 +23116,7 @@ var Luna = (() => {
   }
 
   // src/luna.ts
-  var VERSION2 = "3.1.3.90";
+  var VERSION2 = "3.1.3.93";
   return __toCommonJS(global_exports);
 })();
 //# sourceMappingURL=luna.global.js.map
