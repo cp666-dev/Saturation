@@ -2,7 +2,7 @@
     "package_name": "Saturation by Grieves",
     "id": "com.cp.saturation-grieves",
     "title": "Saturation by Grieves",
-    "version": "0.2.2",
+    "version": "0.2.3",
     "manufacturer": "CP",
     "sdk_version": "3.1.3.90",
     "min_luna_version": "3.1.2",
@@ -19,7 +19,15 @@
     "categories": [
         "Session Management"
     ],
-    "description": "Saturation by Grieves: the full LUNA session, opened in one click.",
+    "description": [
+        "Open the full LUNA session for Saturation by Grieves, exactly as it was mixed. ",
+        "33 tracks with every plugin setting, automation move, bus and edit intact, from the intro to the out hook. 85 BPM in C.\n\n",
+        "See how it was built: Shape drums, stacked hook vocals with dubs, harmonies and a formant-shifted double, Rhodes, organ, strings and guitar, ",
+        "all running through Neve summing, Studer A800 and Oxide tape.\n\n",
+        "One click opens it and saves it to your Sessions, so you can come back to it any time.\n\n",
+        "Uses UAD and UA plugins. Any you don't own will load as missing and stay silent.\n\n",
+        "For non-commercial use only. Access ends after a limited period. You'll be asked to agree to the terms before the session opens."
+    ],
     "icon": "icon.png",
     "screenshot": "screenshot.png"
 }
