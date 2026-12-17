@@ -9,7 +9,7 @@ const SESSION = {
   templateUid: '46c9e73df4df4c6e983d7163d9d60e16',
   folder: 'session/Grieves - Saturation - FULL Version.lunatemplate',
   copyName: 'Saturation by Grieves',
-  addOnId: 'com.cp.saturation-grieves',
+  addOnId: 'com.uaudio.saturation-grieves',
 };
 
 const AddOnLogic = {

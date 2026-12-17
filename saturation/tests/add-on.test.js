@@ -27,7 +27,7 @@ function fakeLuna({ accepts = true, rows = [], templates = [], current } = {}) {
         rows.push({ uid: 'new1', name: opts.name, path: '/Music/new.luna' });
       },
     },
-    gui: { addOns: { items: [{ id: 'com.cp.saturation-grieves', icon: { value: '/AO/Sat/icon.png' } }] } },
+    gui: { addOns: { items: [{ id: 'com.uaudio.saturation-grieves', icon: { value: '/AO/Sat/icon.png' } }] } },
   };
   return { luna, calls, opened };
 }

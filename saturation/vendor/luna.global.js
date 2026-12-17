@@ -177,6 +177,8 @@ var Luna = (() => {
     TrackPresetSelection: () => TrackPresetSelection,
     TransientAnalysis: () => TransientAnalysis,
     Transport: () => Transport,
+    UNDO_ORIGIN_UID: () => UNDO_ORIGIN_UID,
+    UndoEntry: () => UndoEntry,
     Unsupported: () => Unsupported,
     VERSION: () => VERSION2,
     WARP_TRANSIENT_ZONE_NS: () => WARP_TRANSIENT_ZONE_NS,
@@ -1695,6 +1697,13 @@ var Luna = (() => {
     }
     return void 0;
   }
+  var MOCK_UNDO_LIMIT = 64;
+  var UNDO_ORIGIN = "00000000000000000000000000000000";
+  function undoEntryName(controlPath) {
+    const name = controlPath.slice(controlPath.lastIndexOf("/") + 1);
+    const label = name === "gain" ? "Volume" : name.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+    return `${label} Change`;
+  }
   var MockEngine = class _MockEngine {
     nodes = /* @__PURE__ */ new Map();
     ports = /* @__PURE__ */ new Set();
@@ -1726,7 +1735,9 @@ var Luna = (() => {
     /** Per session uid: when its record pass punched in (`Date.now()`), so a take lasts as long as the pass. */
     punchedAt = /* @__PURE__ */ new Map();
     /** Per session uid: undo entries, newest last, and the ones undone (fact 251). */
-    undoStacks = /* @__PURE__ */ new Map();
+    undoHistories = /* @__PURE__ */ new Map();
+    /** The last rowid handed out in `undo_queues`: one table for every session, never reused. */
+    undoRowid = 1;
     /** Control values when a touch began, by control path. */
     touchStarts = /* @__PURE__ */ new Map();
     undoSerial = 0;
@@ -1809,6 +1820,19 @@ var Luna = (() => {
             engine.addSession(uid, { name: body.name ?? String(engine.value(template, "file_name") ?? "Untitled").replace(/\.lunatemplate$/, ""), focused: false, ...tracks ? { tracks } : {} });
             engine.setValue(`/sessions/${uid}`, "loaded", false);
             return { session_uid: uid };
+          },
+          // Fact 278, after deviced's Sesn_Service::DeleteSession: closes the package's open
+          // sessions, moves its folder to the trash and drops its workspace row. LUNA refuses a
+          // package that is playing; the mock does not model playback here.
+          delete_session: (data, engine) => {
+            const body = data ?? {};
+            const pkg = (body.session_package_uid ?? "").replaceAll("-", "");
+            if (!pkg) throw new UAError("uasrv.invalid_property", "post /sessions/delete_session: uasrv.invalid_property", { cmd: "post", path: "/sessions/delete_session" });
+            for (const uid of engine.children("/sessions")) {
+              if (String(engine.value(`/sessions/${uid}`, "session_package_uid") ?? "").replaceAll("-", "") === pkg) engine.removeNode(`/sessions/${uid}`);
+            }
+            if (engine.has(`/workspace/sessions/${pkg}`)) engine.removeNode(`/workspace/sessions/${pkg}`);
+            return null;
           },
           close_session: (data, engine) => {
             const body = data ?? {};
@@ -4593,8 +4617,8 @@ var Luna = (() => {
           return null;
         },
         // Fact 251: undo_uid moves first, then the restored values are pushed.
-        undo: (_d, engine) => engine.undoRedo(uid, "undo"),
-        redo: (_d, engine) => engine.undoRedo(uid, "redo"),
+        undo: (d, engine) => engine.undoRedo(uid, "undo", d?.count),
+        redo: (d, engine) => engine.undoRedo(uid, "redo", d?.count),
         save_session: () => null,
         // While playing, 'now' restarts from the play start; next_bar and loop_end defer, and
         // stopped it does nothing (fact 90). The mock applies 'now' only.
@@ -5129,6 +5153,8 @@ var Luna = (() => {
       this.addNode(`${base}/tracks`);
       this.addNode(`${base}/playlists`);
       this.addNode(`${base}/buses`);
+      this.addNode(`${base}/undo_queues`, { properties: { type: "undo_queues" } });
+      this.addNode(`${base}/undo_queues/${UNDO_ORIGIN}`, { properties: { type: "undo_queue", rowid: 1, uid: UNDO_ORIGIN, name: "origin" }, readOnly: ["rowid", "uid"] });
       this.addNode(`${base}/contexts/main`, {
         properties: { context_type: "main", selection_grouping: true, focus: "tracks", selection_start: null, selection_stop: null, selection_tracks: null, selection_playlists: null, selection_notes: null, last_selected_track: null, pixels_per_tick: 1e-10, timeline_view_start_tick: null, grid_enable: true, grid: "1_4", grid_modifier: "normal", settings: "{}" }
       });
@@ -5435,6 +5461,23 @@ var Luna = (() => {
         for (const trackName of names) make(trackName, trackType, trackType === "instrument" ? "stereo" : "mono");
       }
       return made.length === 1 ? { uid: made[0] } : made.map((uid) => ({ uid }));
+    }
+    /**
+     * Do what clicking a track or bus in LUNA does: select only it in the main context
+     * (`selection_tracks`) and make it the focused channel (`last_selected_track`), so
+     * `session.focusedChannel` and `session.focusedTrack` follow. Writing `selection_tracks`
+     * alone, as `context.select({ trackUids })` does, leaves `last_selected_track` where it was,
+     * in LUNA too: its timeline and mixer write both on a click (fact 282).
+     *
+     * @example
+     * engine.selectTrack('abc', 't1');
+     * await engine.settled();
+     * expect(session.focusedChannel.value?.id).toBe('t1');
+     */
+    selectTrack(sessionUid, trackUid) {
+      const ctx = `/sessions/${sessionUid}/contexts/main`;
+      this.setValue(ctx, "selection_tracks", [trackUid]);
+      this.setValue(ctx, "last_selected_track", trackUid);
     }
     addTrack(sessionUid, id, options = {}) {
       const base = `/sessions/${sessionUid}`;
@@ -6627,7 +6670,7 @@ var Luna = (() => {
       const sessionUid = /^\/sessions\/([^/]+)\//.exec(controlPath)?.[1];
       if (!before || sessionUid === void 0 || this.transactionsOpen(sessionUid) > 0) return;
       if (_MockEngine.CONTROL_VIEWS.every((v) => before[v] === after[v])) return;
-      const entry = { uid: `undo${++this.undoSerial}`, restore: [{ path: controlPath, before, after }] };
+      const entry = { uid: `undo${++this.undoSerial}`, name: undoEntryName(controlPath), restore: [{ path: controlPath, before, after }] };
       const record = () => this.recordUndo(sessionUid, entry);
       if (this.undoEntryDelayMs > 0) {
         this.pendingDeliveries++;
@@ -6638,42 +6681,75 @@ var Luna = (() => {
         }, this.undoEntryDelayMs);
       } else record();
     }
+    /**
+     * Record an undo entry named `name` on a session as a new action would, with nothing for an
+     * undo to restore: it becomes the current entry in `undo_queues`, and the entries an undo
+     * left to redo are removed (fact 281). For testing an undo history without driving edits.
+     *
+     * @example
+     * engine.addUndoEntry('abc', 'Set Marker');
+     * await engine.settled();
+     */
+    addUndoEntry(sessionUid, name) {
+      const uid = `undo${++this.undoSerial}`;
+      this.recordUndo(sessionUid, { uid, name, restore: [] });
+      return uid;
+    }
+    undoHistory(sessionUid) {
+      let history = this.undoHistories.get(sessionUid);
+      if (!history) {
+        history = { entries: [], pos: 0 };
+        this.undoHistories.set(sessionUid, history);
+      }
+      return history;
+    }
     recordUndo(sessionUid, entry) {
-      const stacks = this.undoStacks.get(sessionUid) ?? { undo: [], redo: [] };
-      stacks.undo.push(entry);
-      stacks.redo = [];
-      this.undoStacks.set(sessionUid, stacks);
+      const history = this.undoHistory(sessionUid);
+      const queues = `/sessions/${sessionUid}/undo_queues`;
+      for (const gone of history.entries.splice(history.pos)) this.removeNode(`${queues}/${gone.uid}`);
+      const recorded = { ...entry, rowid: ++this.undoRowid };
+      history.entries.push(recorded);
+      for (const gone of history.entries.splice(0, Math.max(0, history.entries.length - MOCK_UNDO_LIMIT))) this.removeNode(`${queues}/${gone.uid}`);
+      history.pos = history.entries.length;
+      if (this.has(queues)) {
+        this.addNode(`${queues}/${recorded.uid}`, { properties: { type: "undo_queue", rowid: recorded.rowid, uid: recorded.uid, name: recorded.name }, readOnly: ["rowid", "uid"] });
+      }
       this.publishUndo(sessionUid);
     }
     publishUndo(sessionUid) {
-      const stacks = this.undoStacks.get(sessionUid) ?? { undo: [], redo: [] };
+      const history = this.undoHistory(sessionUid);
       const path = `/sessions/${sessionUid}`;
-      this.setValue(path, "undo_uid", stacks.undo.at(-1)?.uid ?? null);
-      this.setValue(path, "can_undo", stacks.undo.length > 0);
-      this.setValue(path, "can_redo", stacks.redo.length > 0);
+      this.setValue(path, "undo_uid", history.entries[history.pos - 1]?.uid ?? null);
+      this.setValue(path, "can_undo", history.pos > 0);
+      this.setValue(path, "can_redo", history.pos < history.entries.length);
     }
     /**
-     * @internal `undo`/`redo`: moves `undo_uid`, then pushes the restored values, and answers
-     * `{ uid }`, or `null` with nothing to undo or redo (fact 251). A redone entry gets a new uid.
+     * @internal `undo`/`redo` of `count` steps (default 1), one at a time: each moves `undo_uid`,
+     * then pushes the values it restored (fact 251). Answers `{ uid }` of the entry it ended on
+     * (the origin's after undoing everything), or `null` with nothing to undo or redo. An entry
+     * keeps its uid when redone (fact 281).
      */
-    undoRedo(sessionUid, which) {
-      const stacks = this.undoStacks.get(sessionUid);
-      const from = which === "undo" ? stacks?.undo : stacks?.redo;
-      const entry = from?.pop();
-      if (stacks && entry) {
-        if (which === "redo") entry.uid = `undo${++this.undoSerial}`;
-        (which === "undo" ? stacks.redo : stacks.undo).push(entry);
+    undoRedo(sessionUid, which, count = 1) {
+      const history = this.undoHistories.get(sessionUid);
+      let steps = 0;
+      while (history && steps < Math.max(1, count)) {
+        const entry = which === "undo" ? history.entries[history.pos - 1] : history.entries[history.pos];
+        if (!entry) break;
+        history.pos += which === "undo" ? -1 : 1;
+        steps++;
         this.publishUndo(sessionUid);
         for (const r of entry.restore) {
           const values = which === "undo" ? r.before : r.after;
           for (const [prop, v] of Object.entries(values)) if (this.has(r.path)) this.setValue(r.path, prop, v);
         }
       }
-      return entry ? { uid: entry.uid } : null;
+      if (!history || steps === 0) return null;
+      return { uid: history.entries[history.pos - 1]?.uid ?? UNDO_ORIGIN };
     }
-    /** The undo entries of a session, oldest first, as uids. */
+    /** The applied undo entries of a session, oldest first, as uids (not those left to redo). */
     undoEntries(sessionUid) {
-      return (this.undoStacks.get(sessionUid)?.undo ?? []).map((e) => e.uid);
+      const history = this.undoHistories.get(sessionUid);
+      return history ? history.entries.slice(0, history.pos).map((e) => e.uid) : [];
     }
     /** @internal Open a transaction on a session (`begin_transaction`). */
     openTransaction(sessionUid, continuous) {
@@ -7297,7 +7373,7 @@ var Luna = (() => {
       const output = engine.keepOutput();
       host = {
         version: DEVTOOLS_HOST_VERSION,
-        sdkVersion: "3.1.3.93",
+        sdkVersion: "3.1.3.101",
         engineUrl: engine.engineUrl,
         module: engine.module,
         state: () => engine.state,
@@ -7531,6 +7607,14 @@ var Luna = (() => {
     persistStatus() {
       return this.module.UAPersist?.status();
     }
+    /**
+     * The Web Lock the tab that saves this page's store holds (fact 279): the site's own, or on an
+     * engine from before site stores the shared one. Undefined without persistence.
+     */
+    storeLock() {
+      const persist = this.module.UAPersist;
+      return persist?.STORE_LOCK ?? persist?.LOCK_NAME;
+    }
     /** Stop the engine. Terminal: reload the page to boot again. */
     shutdown() {
       this.setState("stopping");
@@ -7597,6 +7681,7 @@ var Luna = (() => {
         },
         locateFile: (path, prefix) => `${prefix || engineUrl}${path}${options.strip && path.endsWith(".wasm") ? "?strip=1" : ""}`,
         UAPersistDisabled: options.persist === false,
+        ...options.store !== void 0 ? { UAPersistStore: options.store } : {},
         UAPersistLog: (t) => log(`persist ${t}`, "out")
       });
       engine = new WasmEngine(module, engineUrl);
@@ -9497,13 +9582,16 @@ var Luna = (() => {
       return item;
     }
     /**
-     * Subscribe to `prop` for as long as the group lives.
+     * Subscribe to `prop` for as long as the group lives. With `{ now: true }` the listener
+     * also runs once straight away, so the first paint needs no separate call.
      *
      * @example
-     * bindings.on(track.name, () => { label.textContent = track.name.value ?? ''; });
+     * bindings.on(track.name, () => { label.textContent = track.name.value ?? ''; }, { now: true });
      */
-    on(prop, listener) {
-      return this.add(prop.onChange(listener));
+    on(prop, listener, options = {}) {
+      const off = this.add(prop.onChange(listener));
+      if (options.now && !this.disposed) listener();
+      return off;
     }
     /**
      * Keep the group busy until the returned function is called, for an edit that is not a drag
@@ -9639,6 +9727,8 @@ var Luna = (() => {
     }
     const metaEngineUrl = pageEngineUrl();
     if (metaEngineUrl) out.engineUrl = metaEngineUrl;
+    const store = pageMeta("luna-engine-store");
+    if (store) out.engineStore = store;
     if (!s) return out;
     const host = params.get("host");
     const port = params.get("port");
@@ -11879,7 +11969,9 @@ var Luna = (() => {
     }
     /**
      * Set range, tracks, playlists and/or focus in one go; omitted parts are left alone. `focus`
-     * is what LUNA's selection commands act on: `timeline` for clips (fact 117).
+     * is what LUNA's selection commands act on: `timeline` for clips (fact 117). Selecting tracks
+     * does not make one LUNA's focused channel (`session.focusedChannel`), as a click in LUNA
+     * does: set {@link lastSelectedTrack} too for that (fact 282).
      *
      * @example
      * await ctx.select({ startTick: 0, stopTick: Luna.WHOLE_NOTE, playlistUids: [lane.id], focus: 'timeline' });
@@ -14908,6 +15000,49 @@ var Luna = (() => {
       return this.sorted.filter((m) => (m.location.value ?? 0) <= tick).at(-1);
     }
   };
+
+  // src/model/undo-history.ts
+  var UNDO_ORIGIN_UID = "00000000000000000000000000000000";
+  var UndoEntry = class extends Node {
+    /** LUNA's row id: increases with each new entry and is never reused. */
+    rowid;
+    /** What the entry did, as LUNA's Edit menu would say it (`'Volume Change'`), or a transaction's label. */
+    name;
+    /**
+     * `'current'` for the entry `session.undoUid` names (the origin when it is `null`), `'done'`
+     * for those before it and `'redo'` for those an undo left to redo. `undefined` until both
+     * this entry and the current one are known.
+     *
+     * @example
+     * entry.state.onChange(() => row.classList.toggle('redo', entry.state.value === 'redo'));
+     */
+    state;
+    /** @internal */
+    constructor(client, path, current) {
+      super(client, path);
+      this.rowid = this.prop("rowid");
+      this.name = this.prop("name");
+      this.state = derived([this.rowid, current], () => {
+        const mine = this.rowid.value;
+        const at = current.value;
+        if (mine === void 0 || at === void 0) return void 0;
+        return mine < at ? "done" : mine === at ? "current" : "redo";
+      }, { distinct: true });
+    }
+    /** True for the `origin` entry the history starts with: undoing to it undoes everything. */
+    get isOrigin() {
+      return this.id === UNDO_ORIGIN_UID;
+    }
+  };
+  function currentUndoRowid(history, undoUid) {
+    const members = { value: void 0, onChange: (l) => history().onChange(l) };
+    return derived([undoUid, members], () => {
+      const uid = undoUid.value;
+      if (uid === void 0) return void 0;
+      const entry = history().byId(uid ?? UNDO_ORIGIN_UID);
+      return entry?.rowid.value;
+    }, { distinct: true });
+  }
 
   // src/model/jobs.ts
   function isTerminalJobStatus(status) {
@@ -20407,11 +20542,27 @@ var Luna = (() => {
     canUndo;
     canRedo;
     /**
-     * The uid of the newest undo entry, `null` when there is none: it moves when an edit is
-     * recorded and on every undo or redo. A touched control write's entry is recorded about
-     * 100 ms after the write resolves (fact 251).
+     * The uid of the current undo entry, the one the next undo would undo: it moves to a new
+     * entry when an edit is recorded, and back and forth on every undo or redo. `null` with no
+     * entry to undo. A touched control write's entry is recorded about 100 ms after the write
+     * resolves (fact 251). Read-only: LUNA refuses a write (fact 281); use {@link undoTo}.
      */
     undoUid;
+    /**
+     * The undo history, origin first in rowid order: the applied entries and those an undo
+     * left to redo, each with its {@link UndoEntry.state} (fact 281). Entries from every client
+     * appear. `await session.undoHistory.load()` before the first read.
+     *
+     * @example
+     * await session.undoHistory.load();
+     * session.undoHistory.items.map((e) => `${e.state.value === 'current' ? '>' : ' '} ${e.name.value}`);
+     */
+    get undoHistory() {
+      this.undoCollection ??= new Collection(this.client, `${this.path}/undo_queues`, (p) => new UndoEntry(this.client, p, this.currentUndoRowid), { levels: 2, commands: false, flatvalue: true });
+      return this.undoCollection;
+    }
+    undoCollection;
+    currentUndoRowid;
     changeCount;
     /**
      * The session's solo mode, writable (fact 157). LUNA refuses any value but the two
@@ -20471,7 +20622,7 @@ var Luna = (() => {
      * const muteFocused = async () => {
      *   const channel = session.focusedChannel.value;
      *   if (!channel) return; // nothing focused: do nothing rather than guess
-     *   await channel.mute.set(!channel.mute.value);
+     *   await channel.mute.toggle(); // or channel.mute.real.set(true) for an explicit state
      * };
      * session.focusedChannel.onChange(() => (button.disabled = !session.focusedChannel.value));
      */
@@ -20492,6 +20643,7 @@ var Luna = (() => {
       this.canUndo = this.prop("can_undo");
       this.canRedo = this.prop("can_redo");
       this.undoUid = this.prop("undo_uid");
+      this.currentUndoRowid = currentUndoRowid(() => this.undoHistory, this.undoUid);
       this.changeCount = this.prop("change_count");
       this.soloMode = this.writableProp("solo_mode");
       this.tempoEstablished = this.prop("tempo_established");
@@ -20702,6 +20854,30 @@ var Luna = (() => {
     /** The master bus, once buses are loaded. */
     get master() {
       return this.buses.items.find((b) => b.isMaster);
+    }
+    /**
+     * LUNA's click (metronome) track, once tracks are loaded: the system track with
+     * `trackType` `'click'`. `undefined` before then. Its outputs are the click's main and
+     * cue sends.
+     *
+     * @example
+     * await session.tracks.load();
+     * const click = session.clickTrack;
+     * label.textContent = click ? `${click.name.value}: ${click.outputs.items.length} outputs` : 'No click track';
+     */
+    get clickTrack() {
+      return this.tracks.items.find((t) => t.trackType.value === "click");
+    }
+    /**
+     * LUNA's count-in track, once tracks are loaded: the system track with `trackType`
+     * `'count_in'`. `undefined` before then.
+     *
+     * @example
+     * await session.tracks.load();
+     * label.textContent = session.countInTrack?.name.value ?? '';
+     */
+    get countInTrack() {
+      return this.tracks.items.find((t) => t.trackType.value === "count_in");
     }
     /**
      * Every track and bus in LUNA's order (fact 137): one `order` runs 1..N across both, each
@@ -20986,6 +21162,44 @@ var Luna = (() => {
      */
     redo(count = 1) {
       return this.undoOrRedo("redo", count);
+    }
+    /**
+     * Undo or redo until `uid` is the current entry, in one `undo` or `redo` command, as clicking
+     * a line of LUNA's undo history does (fact 281). Loads {@link undoHistory} if needed. Resolves
+     * once {@link undoUid} is `uid` and LUNA has pushed what changed; nothing is sent when it
+     * already is. Rejects with `not_found` for a uid not in the history, and with `undo_stopped`
+     * (naming the entry LUNA stopped on) when LUNA ends elsewhere.
+     *
+     * @example
+     * await session.undoHistory.load();
+     * const steps = session.undoHistory.items;
+     * await session.undoTo(steps[steps.length - 3]!.id);   // two steps back, in one command
+     */
+    async undoTo(uid) {
+      await this.ready();
+      const history = this.undoHistory;
+      await history.load();
+      await history.membersReady();
+      await undoEntriesRecorded(this.client, this.uid);
+      const where = { path: `${this.path}/undo_queues` };
+      const target = history.byId(uid);
+      if (!target || target.rowid.value === void 0) throw new UAError("not_found", `undoTo(): no undo entry ${uid} in this session`, where);
+      if (this.undoUid.value === void 0) throw new UAError("unavailable", "undoTo(): LUNA has not reported the session's undo_uid", { path: this.path });
+      const at = (u) => history.byId(u ?? UNDO_ORIGIN_UID);
+      const current = at(this.undoUid.value)?.rowid.value;
+      if (current === void 0) throw new UAError("not_found", `undoTo(): the current undo entry ${String(this.undoUid.value)} is not in the history`, where);
+      const goal = target.rowid.value;
+      if (goal === current) return;
+      const lo = Math.min(goal, current);
+      const hi = Math.max(goal, current);
+      const steps = history.items.filter((e) => (e.rowid.value ?? -1) > lo && (e.rowid.value ?? -1) <= hi).length;
+      const reply = await this.undoOrRedo(goal < current ? "undo" : "redo", steps);
+      const landed = reply?.uid;
+      if (landed !== uid && !(landed === void 0 && (this.undoUid.value ?? UNDO_ORIGIN_UID) === uid)) {
+        const name = landed === void 0 ? void 0 : at(landed)?.name.value;
+        throw new UAError("undo_stopped", `undoTo(): LUNA stopped on ${name ? `"${name}" (${landed})` : String(landed ?? this.undoUid.value)}, not ${uid}`, { path: this.path });
+      }
+      await settle(() => (this.undoUid.value ?? UNDO_ORIGIN_UID) === uid, "undoTo()", { path: this.path, disposed: () => this.disposed });
     }
     async undoOrRedo(command, count) {
       await undoEntriesRecorded(this.client, this.uid);
@@ -21795,6 +22009,7 @@ var Luna = (() => {
       this.groups.dispose();
       this.storage.dispose();
       this.contexts.dispose();
+      this.undoCollection?.dispose();
       this.recordTakes.dispose();
       this.sourcesCollection?.dispose();
       this.sourcesRelease?.();
@@ -22090,6 +22305,16 @@ var Luna = (() => {
       const uid = reply?.session_uid;
       if (!uid) throw new Error("new_session did not return a session_uid");
       return this.loadSession(uid, options.timeoutMs);
+    }
+    /**
+     * @hidden Delete a session package: LUNA closes its open sessions, moves its folder to the
+     * trash and drops it from the workspace (fact 278). LUNA refuses one that is playing.
+     *
+     * @example
+     * await luna.sessions.deletePackage('7d3c0f9e2b8a4c61a5e4f0b9c2d1e3a7');
+     */
+    async deletePackage(sessionPackageUid) {
+      await this.post("delete_session", { session_package_uid: sessionPackageUid.replaceAll("-", "") });
     }
     /** Open an existing session package by its uid (see `/workspace/sessions`). */
     async open(sessionPackageUid, timeoutMs) {
@@ -22982,10 +23207,169 @@ var Luna = (() => {
     return typeof value === "object" && value !== null && !Array.isArray(value) && "value" in value ? value.value : value;
   }
 
+  // src/client/read-only-notice.ts
+  var READ_ONLY_NOTICE_ID = "luna-read-only-notice";
+  var READ_ONLY_TEXT = "This Add On is open in another tab, and only that tab can save changes. Changes you make in this tab won't be saved.";
+  var SHARED_READ_ONLY_TEXT = "Another tab is sharing storage with this one, and only that tab can save changes. Changes you make in this tab won't be saved.";
+  var FREED_TEXT = "Other tabs have closed. Reload to allow saving in this tab. Note: You will lose any changes made in this tab.";
+  var WATCH_MS = 3e3;
+  function isReadOnly(engine) {
+    return engine.persistStatus()?.mode === "readonly";
+  }
+  var STYLE = `
+:host { all: initial; }
+.bar {
+  position: fixed; top: 0; left: 0; right: 0; z-index: 2147483646;
+  display: flex; align-items: center; gap: 12px;
+  padding: 8px 12px;
+  font: 13px/1.4 system-ui, -apple-system, sans-serif;
+  color: #fff; background: rgba(30, 30, 34, 0.96);
+  border-bottom: 2px solid #e0a030;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
+}
+.bar[hidden] { display: none; }
+.text { flex: 1; }
+button {
+  font: inherit; color: inherit; cursor: pointer;
+  background: transparent; border: 1px solid rgba(255, 255, 255, 0.35); border-radius: 999px;
+  padding: 2px 12px;
+}
+button[hidden] { display: none; }
+.close { border: none; padding: 2px 6px; font-size: 16px; line-height: 1; opacity: 0.75; }
+.close:hover { opacity: 1; }
+`;
+  function showReadOnlyNotice(engine, env = {}) {
+    if (!isReadOnly(engine)) return void 0;
+    const doc = globalThis.document;
+    if (!doc || doc.getElementById(READ_ONLY_NOTICE_ID)) return void 0;
+    const site = engine.persistStatus()?.["site"];
+    const busyText = typeof site === "string" && site !== "" ? READ_ONLY_TEXT : SHARED_READ_ONLY_TEXT;
+    const host = doc.createElement("div");
+    host.id = READ_ONLY_NOTICE_ID;
+    const root = host.attachShadow({ mode: "open" });
+    const style = doc.createElement("style");
+    style.textContent = STYLE;
+    const bar = doc.createElement("div");
+    bar.className = "bar";
+    bar.setAttribute("role", "status");
+    const text = doc.createElement("span");
+    text.className = "text";
+    text.textContent = busyText;
+    const reload = doc.createElement("button");
+    reload.type = "button";
+    reload.className = "reload";
+    reload.textContent = "Reload";
+    reload.hidden = true;
+    const close = doc.createElement("button");
+    close.type = "button";
+    close.className = "close";
+    close.textContent = "\u2715";
+    close.setAttribute("aria-label", "Dismiss");
+    bar.append(text, reload, close);
+    root.append(style, bar);
+    const doReload = env.reload ?? (() => globalThis.location?.reload());
+    reload.addEventListener("click", () => doReload());
+    close.addEventListener("click", () => {
+      bar.hidden = true;
+    });
+    const attach = () => {
+      if (!host.isConnected) doc.body?.appendChild(host);
+    };
+    if (doc.body) attach();
+    else doc.addEventListener("DOMContentLoaded", attach, { once: true });
+    let state = "busy";
+    const lock = engine.storeLock();
+    const locks = "locks" in env ? env.locks : globalThis.navigator?.locks;
+    const check = async () => {
+      if (!lock || !locks) return;
+      let held;
+      try {
+        const snapshot = await locks.query();
+        held = (snapshot.held ?? []).some((l) => l.name === lock);
+      } catch {
+        return;
+      }
+      const next = held ? "busy" : "free";
+      if (next === state) return;
+      state = next;
+      text.textContent = next === "free" ? FREED_TEXT : busyText;
+      reload.hidden = next !== "free";
+      if (next === "free") bar.hidden = false;
+    };
+    const timer = lock && locks ? setInterval(() => void check(), env.intervalMs ?? WATCH_MS) : void 0;
+    return {
+      element: host,
+      get state() {
+        return state;
+      },
+      check,
+      dispose() {
+        if (timer !== void 0) clearInterval(timer);
+        doc.removeEventListener("DOMContentLoaded", attach);
+        host.remove();
+      }
+    };
+  }
+
+  // src/client/web-session.ts
+  var WEB_SESSION_META = "luna-web-session";
+  function pageWebSession() {
+    const doc = globalThis.document;
+    const meta = doc?.querySelector?.(`meta[name="${WEB_SESSION_META}"]`);
+    const mode = meta?.getAttribute("content");
+    if (!meta || mode !== "new" && mode !== "fresh") return void 0;
+    const packageUid = (meta.getAttribute("data-package-uid") ?? "").replaceAll("-", "").toLowerCase();
+    if (!/^[0-9a-f]{32}$/.test(packageUid)) return void 0;
+    const name = meta.getAttribute("data-name")?.trim() || "Web Session";
+    return { mode, packageUid, name };
+  }
+  async function ensureWebSession(client, request2) {
+    try {
+      await client.sessions.ready();
+      if (client.sessions.current()) return "present";
+      let listed = false;
+      try {
+        listed = (await client.workspace.query()).some((row) => row.uid.replaceAll("-", "").toLowerCase() === request2.packageUid && row.online);
+      } catch (err) {
+        client.log("debug", `web session: could not query the workspace (${err.message}); creating the session`);
+      }
+      if (listed && request2.mode === "new") {
+        try {
+          await client.sessions.open(request2.packageUid);
+          return "opened";
+        } catch (err) {
+          client.log("warn", `web session: could not reopen "${request2.name}" (${err.message}); creating a new one`);
+          await client.sessions.create({ name: request2.name });
+          return "created";
+        }
+      }
+      if (listed) {
+        try {
+          await client.sessions.deletePackage(request2.packageUid);
+        } catch (err) {
+          client.log("warn", `web session: could not delete the last "${request2.name}" (${err.message}); creating a new one beside it`);
+          await client.sessions.create({ name: request2.name });
+          return "created";
+        }
+        await client.sessions.create({ name: request2.name, sessionPackageUid: request2.packageUid });
+        return "replaced";
+      }
+      await client.sessions.create({ name: request2.name, sessionPackageUid: request2.packageUid });
+      return "created";
+    } catch (err) {
+      client.log("warn", `web session: could not open a session (${err.message})`);
+      return "failed";
+    }
+  }
+
   // src/client/connect.ts
   async function connect(options = {}) {
     const client = await open(options);
     if (options.log !== void 0) client.log = options.log;
+    if (client.engine === "wasm" && options.port_ === void 0) {
+      const request2 = options.webSession === void 0 ? pageWebSession() : options.webSession;
+      if (request2) await ensureWebSession(client, request2);
+    }
     return client;
   }
   async function open(options) {
@@ -23005,9 +23389,11 @@ var Luna = (() => {
       const boot = { ...tools ? { keepOutput: true } : {}, ...options.wasm ?? {} };
       if (options.engineUrl !== void 0) boot.engineUrl = options.engineUrl;
       else if (fromLocation.engineUrl !== void 0) boot.engineUrl = fromLocation.engineUrl;
+      if (boot.store === void 0 && fromLocation.engineStore !== void 0) boot.store = fromLocation.engineStore;
       const engine2 = await bootWasmEngine(boot);
       const port2 = new WasmPort(engine2, options.requestTimeoutMs !== void 0 ? { requestTimeoutMs: options.requestTimeoutMs } : {});
       if (tools && options.devToolsButton !== false) addDevToolsButton(engine2);
+      if (options.readOnlyNotice !== false) showReadOnlyNotice(engine2);
       return new Client(port2, "wasm");
     }
     const host = options.host ?? fromLocation.host;
@@ -23116,7 +23502,7 @@ var Luna = (() => {
   }
 
   // src/luna.ts
-  var VERSION2 = "3.1.3.93";
+  var VERSION2 = "3.1.3.101";
   return __toCommonJS(global_exports);
 })();
 //# sourceMappingURL=luna.global.js.map
