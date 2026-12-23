@@ -8,4 +8,4 @@ One click opens it and saves it to your Sessions, so you can come back to it any
 
 Don't have every plugin it uses? That's fine. It still opens and plays, and anything you're missing just sits there switched off. It won't sound exactly like the record, but every track, clip and fader is there for your Add On to work with.
 
-Post clips of your Add On working on it wherever you like, credited as "Saturation" by Grieves. Please don't share the session or the stems, and don't release anything made from them. Non-commercial use only, for a limited period. You'll be asked to agree to the terms before it opens.
+Please don't share the session or the stems, and don't release anything made from them. Non-commercial use only, for a limited period. You'll be asked to agree to the terms before it opens.
